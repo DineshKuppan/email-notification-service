@@ -8,7 +8,7 @@ The requirements are in [`DRAFT-PLAN-SPEC.md`](DRAFT-PLAN-SPEC.md). The design a
 
 **Status:** All planned phases (0–6) are done: CSV import, sending, retries with backoff, suppression, progress tracking, the completion webhook, graceful degradation, Alembic migrations, PostgreSQL, standalone workers, Docker, and structured logs.
 
-**Contents:** [1. How it works](#1-how-it-works) · [2. Prerequisites](#2-prerequisites) · [3. Install](#3-install) · [4. Start the service](#4-start-the-service) · [5. Send a campaign (walkthrough)](#5-send-a-campaign-walkthrough) · [6. Simulating delivery failures](#6-simulating-delivery-failures) · [7. Configuration](#7-configuration) · [8. Operating notes](#8-operating-notes) · [9. API reference (prefix `/api/v1`)](#9-api-reference-prefix-apiv1) · [10. Development](#10-development)
+**Contents:** [1. How it works](#1-how-it-works) · [2. Prerequisites](#2-prerequisites) · [3. Install](#3-install) · [4. Start the service](#4-start-the-service) · [5. Send a campaign (walkthrough)](#5-send-a-campaign-walkthrough) · [6. Simulating delivery failures](#6-simulating-delivery-failures) · [7. Security and unsubscribe](#7-security-and-unsubscribe) · [8. Configuration](#8-configuration) · [9. Operating notes](#9-operating-notes) · [10. API reference (prefix `/api/v1`)](#10-api-reference-prefix-apiv1) · [11. Development](#11-development)
 
 ---
 
@@ -394,6 +394,8 @@ SEND_RATE_PER_SECOND=5   # stay under your provider's rate limit
 
 ## 5. Send a campaign (walkthrough)
 
+These examples assume `API_KEYS` is empty, which is the local default. If you set keys, add `-H "Authorization: Bearer <key>"` to every `/api/v1` call (see [Security and unsubscribe](#7-security-and-unsubscribe)).
+
 These steps use a sample list at `data/recipients.csv`. The `data/` folder is in `.gitignore`, so create the file if it isn't there:
 
 ```bash
@@ -474,10 +476,10 @@ curl -s "localhost:8000/api/v1/campaigns/$CID/deliveries?status=FAILED"
 curl -s -X POST localhost:8000/api/v1/campaigns/$CID/cancel
 ```
 
-In the browser, the web app uses `EventSource`:
+In the browser, the web app uses `EventSource`. Open the campaign's `links.events`: when API keys are on, it carries the stream token that `EventSource` needs, because it can't send headers.
 
 ```js
-const es = new EventSource(`/api/v1/campaigns/${id}/events`);
+const es = new EventSource(campaign.links.events);
 es.addEventListener("progress", (e) => render(JSON.parse(e.data)));
 es.addEventListener("completed", (e) => { render(JSON.parse(e.data)); es.close(); });
 ```
@@ -575,7 +577,76 @@ curl -s "localhost:8000/api/v1/campaigns/$CID/deliveries?status=FAILED"     # wh
 | `tests/integration/test_campaigns_api.py` | Request edge cases for `POST /api/v1/campaigns`: missing, null or wrongly typed fields, malformed JSON, form-encoded bodies, bad `callback_url` schemes, CR/LF in `subject`, an over-long `Idempotency-Key`, exact length limits for body and subject, Unicode content, unknown fields being ignored, and one list used by several campaigns. Idempotency: `409` when a key is reused with a different body, subject, `callback_url`, list or uploaded file, or across endpoints. Equivalent payloads (trimmed or default subject, unknown fields) still replay, a conflict leaves the original replayable, legacy campaigns without a fingerprint still replay, and requests without a key are never deduplicated |
 | `tests/unit/test_simulated_provider.py` | Tag parsing (including look-alikes that must *not* match) and each scenario's error type |
 
-## 7. Configuration
+## 7. Security and unsubscribe
+
+### API keys and CORS (for the browser app)
+
+```bash
+API_KEYS=key-for-web-app,key-being-rotated-out      # clients send: Authorization: Bearer <key>
+CORS_ALLOWED_ORIGINS=https://app.example.com         # the web app's origin(s)
+SECRET_KEY=$(python -c "import secrets; print(secrets.token_urlsafe(48))")
+PUBLIC_BASE_URL=https://mail-api.example.com         # where this service is reachable
+```
+
+- **Keys:** every `/api/v1` route requires `Authorization: Bearer <key>`. Without a valid key the response is `401` with `WWW-Authenticate: Bearer`. List several keys to rotate without downtime. `/health`, `/ready` and the unsubscribe pages stay public. Swagger UI's **Authorize** button takes a key.
+- **Development:** with `API_KEYS` empty the API is open, and a warning is logged at startup.
+- **Production checks:** with `APP_ENV=prod`, startup fails unless `API_KEYS` and a `SECRET_KEY` of at least 32 characters are set, and `CORS_ALLOWED_ORIGINS=*` is refused.
+- **CORS:** allows `Authorization`, `Content-Type` and `Idempotency-Key`, and exposes `Location`. No cookies are involved.
+- **Progress stream:** a browser's `EventSource` cannot send headers. Campaign responses therefore include `links.events` with a short-lived signed token (`EVENTS_TOKEN_TTL_SECONDS`, default 5 min) that only opens *that* campaign's stream. Get a fresh link with `GET /campaigns/{id}`. The token is checked when the stream opens, and an open stream keeps running after it expires.
+
+```js
+const headers = { Authorization: `Bearer ${apiKey}` };
+const campaign = await (await fetch(`${api}/api/v1/campaigns/${id}`, { headers })).json();
+const es = new EventSource(`${api}${campaign.links.events}`);   // the link carries the token
+es.addEventListener("progress", (e) => render(JSON.parse(e.data)));
+es.addEventListener("completed", (e) => { render(JSON.parse(e.data)); es.close(); });
+```
+
+Keep API keys on a backend you control where possible. A key embedded in a public single-page app can be read by its users.
+
+### One-click unsubscribe
+
+Gmail and Yahoo require bulk senders to support one-click unsubscribe (RFC 8058). Every message carries a personal, signed link:
+
+```
+List-Unsubscribe: <https://mail-api.example.com/unsubscribe/eyJk…>
+List-Unsubscribe-Post: List-Unsubscribe=One-Click
+```
+
+The same link appears in a footer line at the end of the body. Set `UNSUBSCRIBE_FOOTER=false` to drop the footer; the headers are always sent.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant W as Delivery worker
+    participant P as Mail provider (Gmail, Yahoo, …)
+    actor R as Recipient
+    participant U as /unsubscribe/{token}
+    participant D as Database
+
+    W->>P: Message with List-Unsubscribe + List-Unsubscribe-Post headers
+    P->>R: Shows an "Unsubscribe" button next to the sender
+    alt One-click button in the mail app
+        R->>P: Click
+        P->>U: POST List-Unsubscribe=One-Click
+    else Footer link in the message
+        R->>U: GET (opens a confirmation page, changes nothing)
+        R->>U: POST (presses "Unsubscribe")
+    end
+    U->>U: Verify the signed token (address + campaign)
+    U->>D: Add the address to suppressions (UNSUBSCRIBED)
+    U-->>R: "You are unsubscribed" (repeating it is harmless)
+    Note over W,D: Later campaigns, and deliveries already queued, skip the address as SUPPRESSED
+```
+
+- **GET never unsubscribes:** mail scanners and link previewers fetch URLs with GET, so only the POST changes anything.
+- **Bad links:** an invalid or tampered link returns `400` and changes nothing.
+- **Page safety:** pages set `Referrer-Policy: no-referrer` (the URL holds the token), forbid framing, and aren't cached.
+- **Scope:** unsubscribing is global, covering every list and campaign from this service. An address that's already suppressed (for example after a hard bounce) keeps its original reason.
+- **`SECRET_KEY` must stay stable:** links don't expire, but changing `SECRET_KEY` invalidates every unsubscribe link already sent.
+- **`PUBLIC_BASE_URL`:** must be the address recipients can reach. A path prefix such as `https://example.com/mail` works.
+
+## 8. Configuration
 
 All settings are environment variables (or `.env`) loaded by `src/email_service/config.py`. [`.env.example`](.env.example) lists every variable with its default. Invalid values stop the service at startup with a clear error. These are the settings you're most likely to change:
 
@@ -592,8 +663,13 @@ All settings are environment variables (or `.env`) loaded by `src/email_service/
 | `CIRCUIT_BREAKER_FAILURE_THRESHOLD` / `CIRCUIT_BREAKER_RESET_SECONDS` | `5` / `30` | Pause sending after this many consecutive failures, for this long |
 | `WORKER_ENABLED` | `true` | Set to `false` to run the API only. Campaigns are queued, and standalone workers (`python -m email_service.worker`) send them |
 | `MAX_CSV_BYTES` / `MAX_RECIPIENTS_PER_LIST` | 5 MiB / 50 000 | Upload limits |
+| `API_KEYS` | *(empty: open)* | Comma-separated Bearer keys for `/api/v1`. Required when `APP_ENV=prod` |
+| `CORS_ALLOWED_ORIGINS` | *(empty: no CORS)* | Comma-separated browser origins allowed to call the API |
+| `SECRET_KEY` | dev-only default | Signs stream tokens and unsubscribe links. At least 32 characters, keep it stable. Required when `APP_ENV=prod` |
+| `PUBLIC_BASE_URL` | `http://localhost:8000` | Public address used in unsubscribe links |
+| `EVENTS_TOKEN_TTL_SECONDS` / `UNSUBSCRIBE_FOOTER` | `300` / `true` | Stream-link lifetime; whether to add the unsubscribe footer line |
 
-## 8. Operating notes
+## 9. Operating notes
 
 - **Reset all data:** stop the service and delete the database, `rm data/email_service.db*`. It's recreated, and migrated, on the next start. With Docker: `docker compose down -v`.
 - **Delivery statuses:**
@@ -620,12 +696,15 @@ All settings are environment variables (or `.env`) loaded by `src/email_service/
 | Deliveries stuck in `RETRYING`, `/ready` shows `email_provider: open` | The SMTP server is unreachable or rejecting the login. Check `SMTP_*` settings and the server logs. Sending resumes once the provider recovers |
 | Everything stays `PENDING` | `WORKER_ENABLED=false`, or the service isn't running |
 | An address comes back `SUPPRESSED` | It was sent a message within `SUPPRESSION_WINDOW_SECONDS`, or an earlier send failed permanently (for example, 550 unknown user) |
+| `401` with `WWW-Authenticate: Bearer` | `API_KEYS` is set and the request has no valid `Authorization: Bearer <key>`. For the stream, the link's token expired: `GET` the campaign again for a fresh `links.events` |
+| Browser shows a CORS error | The page's origin isn't in `CORS_ALLOWED_ORIGINS` (scheme, host and port must match exactly) |
+| Unsubscribe link says "not valid" | `SECRET_KEY` changed after the email was sent, or the link was cut off. Links only stay valid with the same `SECRET_KEY` |
 | `422` on upload | No email column, no valid address, or a file that isn't UTF-8. The response lists rejected rows with reasons |
 | `413` on upload | The file is larger than `MAX_CSV_BYTES`, or has more than `MAX_RECIPIENTS_PER_LIST` valid addresses |
 
-## 9. API reference (prefix `/api/v1`)
+## 10. API reference (prefix `/api/v1`)
 
-The full schema is in the Swagger UI at `/docs`.
+The full schema is in the Swagger UI at `/docs`. When `API_KEYS` is set, every `/api/v1` route needs `Authorization: Bearer <key>`. The events stream also accepts the `token` from `links.events`.
 
 | Endpoint | Purpose |
 |---|---|
@@ -637,13 +716,15 @@ The full schema is in the Swagger UI at `/docs`.
 | `GET /campaigns/{id}/events` | Server-Sent Events: `progress` events, then one `completed` event |
 | `GET /campaigns/{id}/deliveries?status=&limit=&cursor=` | Per-recipient status, attempts and last error |
 | `POST /campaigns/{id}/cancel` | Cancel the deliveries not yet sent (`409` if the campaign has already finished) |
-| `GET /health`, `GET /ready` | Liveness; readiness (`ok` / `degraded` / `unavailable`) |
+| `GET /health`, `GET /ready` | Liveness; readiness (`ok` / `degraded` / `unavailable`). Public |
+| `GET /unsubscribe/{token}` | Confirmation page for the link in every email. Public; changes nothing |
+| `POST /unsubscribe/{token}` | Unsubscribe (also the RFC 8058 one-click target). Public, idempotent |
 
 **Known limitations:**
 - Sending is at-least-once. If the process dies after the provider accepted a message but before the result was saved, that message is retried, so the recipient can get it twice.
 - `callback_url` can point anywhere. In production, restrict webhook destinations to prevent server-side request forgery (SSRF).
 
-## 10. Development
+## 11. Development
 
 ```bash
 uv run pytest                                   # all tests (~10s); never sends real email

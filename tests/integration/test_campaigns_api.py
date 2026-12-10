@@ -14,7 +14,7 @@ from email_service.db.models import Campaign, Delivery, RecipientList
 from email_service.main import create_app
 from email_service.providers.base import PermanentProviderError
 from tests.fakes import FakeClock, MockSender
-from tests.helpers import API, create_campaign, drain, get_campaign, import_list
+from tests.helpers import API, campaign_text, create_campaign, drain, get_campaign, import_list
 
 EMAILS = ["a@example.com", "b@example.com", "c@example.com"]
 
@@ -32,7 +32,7 @@ async def test_campaign_sends_to_every_recipient_once(
     assert await drain(container) == 3
 
     assert sorted(sender.sent_to) == EMAILS
-    assert {(e.subject, e.body, e.sender) for e in sender.sent} == {
+    assert {(e.subject, campaign_text(e.body), e.sender) for e in sender.sent} == {
         ("News", "Hi all", "no-reply@example.com")
     }
     done = await get_campaign(client, created["id"])
@@ -322,7 +322,7 @@ async def test_unicode_content_is_delivered_intact(
         client, await import_list(client, ["a@example.com"]), body=body, subject=subject
     )
     await drain(container)
-    assert (sender.sent[0].subject, sender.sent[0].body) == (subject, body)
+    assert (sender.sent[0].subject, campaign_text(sender.sent[0].body)) == (subject, body)
 
 
 async def test_subject_is_trimmed(
@@ -391,7 +391,7 @@ async def test_key_reused_with_different_payload_is_409(
     replay = await client.post(f"{API}/campaigns", json=original, headers=headers)
     assert (replay.status_code, replay.json()["id"]) == (200, first.json()["id"])
     await drain(container)
-    assert [(e.to, e.body) for e in sender.sent] == [("a@example.com", "one")]
+    assert [(e.to, campaign_text(e.body)) for e in sender.sent] == [("a@example.com", "one")]
 
 
 @pytest.mark.parametrize(
@@ -495,7 +495,7 @@ async def test_same_list_can_be_used_by_several_campaigns(
     ids = {(await create_campaign(client, list_id, body=f"msg {i}"))["id"] for i in range(3)}
     assert len(ids) == 3
     await drain(container)
-    assert sorted(e.body for e in sender.sent) == ["msg 0", "msg 1", "msg 2"]
+    assert sorted(campaign_text(e.body) for e in sender.sent) == ["msg 0", "msg 1", "msg 2"]
 
 
 @pytest.mark.parametrize(("body", "expected"), [("same", 200), ("different", 409)])

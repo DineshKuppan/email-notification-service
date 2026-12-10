@@ -198,7 +198,9 @@ Each phase is one reviewable change. The suite (`uv run pytest`) and `uv run ruf
   - CI runs the suite on both databases.
 
 ## 8. Future enhancements (out of scope)
-Provider bounce and complaint webhooks (true delivered and bounced states), unsubscribe links, templating and
+*Done after Phase 6:* API keys, CORS and stream tokens; one-click unsubscribe (RFC 8058).
+
+Provider bounce and complaint webhooks (true delivered and bounced states), templating and
 personalization from CSV columns, auth and multi-tenancy, scheduled sends, Redis/Celery or SQS when one process is not enough.
 
 ## 9. Open questions

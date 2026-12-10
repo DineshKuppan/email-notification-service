@@ -16,7 +16,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.exc import OperationalError
 
 from email_service.api.deps import require_api_key
-from email_service.api.routes import campaigns, events, health, lists
+from email_service.api.routes import campaigns, events, health, lists, unsubscribe
 from email_service.clock import Clock
 from email_service.config import Settings, get_settings
 from email_service.container import build_container
@@ -87,6 +87,7 @@ def create_app(
 
     protected = [Depends(require_api_key)]
     app.include_router(health.router)  # public: liveness / readiness probes
+    app.include_router(unsubscribe.router)  # public: the signed token is the credential
     app.include_router(lists.router, prefix=settings.api_prefix, dependencies=protected)
     app.include_router(campaigns.router, prefix=settings.api_prefix, dependencies=protected)
     app.include_router(events.router, prefix=settings.api_prefix)  # key or stream token

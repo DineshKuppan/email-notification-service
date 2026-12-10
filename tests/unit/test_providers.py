@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from email.message import EmailMessage
+from email import message_from_bytes
+from email.policy import default
 from typing import Any
 
 import aiosmtplib
@@ -44,8 +45,8 @@ async def test_console_sender_returns_message_id() -> None:
 async def test_smtp_builds_plain_text_message(monkeypatch: pytest.MonkeyPatch) -> None:
     captured: dict[str, Any] = {}
 
-    async def fake_send(message: EmailMessage, **kwargs: Any) -> None:
-        captured["message"] = message
+    async def fake_send(message: bytes, **kwargs: Any) -> None:
+        captured["message"] = message_from_bytes(message, policy=default)
         captured["kwargs"] = kwargs
 
     monkeypatch.setattr(aiosmtplib, "send", fake_send)
@@ -63,6 +64,7 @@ async def test_smtp_builds_plain_text_message(monkeypatch: pytest.MonkeyPatch) -
     kwargs = captured["kwargs"]
     assert (kwargs["hostname"], kwargs["port"], kwargs["use_tls"]) == ("mail.test", 2525, True)
     assert (kwargs["username"], kwargs["password"]) == ("user", "pw")
+    assert (kwargs["sender"], kwargs["recipients"]) == ("no-reply@example.com", ["a@example.com"])
 
 
 @pytest.mark.parametrize(

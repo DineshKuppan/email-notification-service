@@ -30,6 +30,9 @@ class Settings(BaseSettings):
     # --- Database ------------------------------------------------------------
     # Swap to "postgresql+asyncpg://user:pass@host/db" once Postgres support lands (Phase 6).
     database_url: str = "sqlite+aiosqlite:///./data/email_service.db"
+    # Apply Alembic migrations on startup. Turn off when a separate step runs
+    # `python -m email_service.migrate` (e.g. several API/worker processes on one Postgres).
+    auto_migrate: bool = True
 
     # --- Email provider ------------------------------------------------------
     email_provider: Literal["console", "smtp", "simulated"] = "console"

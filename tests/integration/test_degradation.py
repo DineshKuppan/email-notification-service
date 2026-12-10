@@ -246,7 +246,6 @@ async def test_shutdown_finishes_in_flight_and_releases_the_rest(
 ) -> None:
     app, sender, cid = await run_shutdown_scenario(settings, clock, finish_in_flight=True)
     container: Container = app.state.container
-    await container.db.create_all()
     rows = await statuses(container, cid)
     assert sender.sent_to == [rows[0][0]]
     assert [r[1:] for r in rows] == [("DELIVERED", 1), ("PENDING", 0), ("PENDING", 0)]

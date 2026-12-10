@@ -18,6 +18,7 @@ from email_service.api.routes import campaigns, events, health, lists
 from email_service.clock import Clock
 from email_service.config import Settings, get_settings
 from email_service.container import build_container
+from email_service.db.migrate import migrate
 from email_service.logging_config import configure_logging
 from email_service.providers.base import EmailSender
 
@@ -40,7 +41,8 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         logger.info("starting email-notification-service (env=%s)", settings.app_env)
-        await container.db.create_all()
+        if settings.auto_migrate:
+            await migrate(container.db)
         if settings.worker_enabled:
             container.worker.start()
         try:

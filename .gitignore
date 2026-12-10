@@ -8,3 +8,12 @@ wheels/
 
 # Virtual environments
 .venv
+
+# Local runtime data / secrets
+data/
+.env
+.coverage
+htmlcov/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/

@@ -25,6 +25,8 @@ class Settings(BaseSettings):
     # --- App -----------------------------------------------------------------
     app_env: Literal["dev", "test", "prod"] = "dev"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
+    # text: human-readable lines. json: one JSON object per line, for log shippers.
+    log_format: Literal["text", "json"] = "text"
     api_prefix: str = "/api/v1"
 
     # --- Database ------------------------------------------------------------

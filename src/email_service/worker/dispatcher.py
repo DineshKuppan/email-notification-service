@@ -106,7 +106,11 @@ class Dispatcher:
             )
             await session.commit()
         if n:
-            logger.info("released %d claimed deliveries back to the queue", n)
+            logger.info(
+                "released %d claimed deliveries back to the queue",
+                n,
+                extra={"worker_id": self.worker_id},
+            )
         return n
 
     def batch_limit(self) -> int:
@@ -198,7 +202,11 @@ class Dispatcher:
             )
             await session.commit()
         if campaign_ids:
-            logger.warning("reclaimed expired leases in campaigns %s", sorted(campaign_ids))
+            logger.warning(
+                "reclaimed expired leases in campaigns %s",
+                sorted(campaign_ids),
+                extra={"worker_id": self.worker_id},
+            )
             await self._finalize(campaign_ids)
 
     async def _claim(self, limit: int) -> list[ClaimedDelivery]:
@@ -257,7 +265,9 @@ class Dispatcher:
             # TransientProviderError, and anything unexpected: an unknown error is safer to retry
             # (bounded by RETRY_MAX_ATTEMPTS) than to fail outright, and must not kill the loop.
             if not isinstance(exc, ProviderError):
-                logger.exception("unexpected error sending delivery %s", delivery.id)
+                logger.exception(
+                    "unexpected error sending delivery %s", delivery.id, extra=self._ctx(delivery)
+                )
             self.breaker.record_failure()
             await self._on_transient_failure(delivery, attempt_no, exc, self._elapsed_ms(started))
             return
@@ -287,7 +297,11 @@ class Dispatcher:
         error = _describe(exc)
         now = self.clock.now()
         logger.warning(
-            "delivery %s to %s failed permanently: %s", delivery.id, delivery.email, error
+            "delivery %s to %s failed permanently: %s",
+            delivery.id,
+            delivery.email,
+            error,
+            extra=self._ctx(delivery, attempt=attempt_no, outcome="permanent_error"),
         )
         async with self.db.session() as session:
             await repo.record_attempt(
@@ -321,7 +335,13 @@ class Dispatcher:
         if attempt_no >= s.retry_max_attempts:
             new_status = DeliveryStatus.FAILED
             error = f"{error} (gave up after {attempt_no} attempts)"
-            logger.warning("delivery %s to %s failed: %s", delivery.id, delivery.email, error)
+            logger.warning(
+                "delivery %s to %s failed: %s",
+                delivery.id,
+                delivery.email,
+                error,
+                extra=self._ctx(delivery, attempt=attempt_no, outcome="gave_up"),
+            )
         else:
             new_status = DeliveryStatus.RETRYING
             delay = backoff_delay(
@@ -339,6 +359,9 @@ class Dispatcher:
                 attempt_no,
                 error,
                 delay,
+                extra=self._ctx(
+                    delivery, attempt=attempt_no, outcome="retrying", retry_in_s=round(delay, 3)
+                ),
             )
         async with self.db.session() as session:
             await repo.record_attempt(
@@ -363,9 +386,23 @@ class Dispatcher:
                 )
                 await session.commit()
             if status is not None:
-                logger.info("campaign %s finished: %s", campaign_id, status)
+                logger.info(
+                    "campaign %s finished: %s",
+                    campaign_id,
+                    status,
+                    extra={"campaign_id": campaign_id, "campaign_status": str(status)},
+                )
                 if self.on_campaign_finished is not None:
                     await self.on_campaign_finished(campaign_id, status)
+
+    def _ctx(self, delivery: ClaimedDelivery, **fields: object) -> dict[str, object]:
+        """Structured-log fields for one delivery (top-level keys with LOG_FORMAT=json)."""
+        return {
+            "campaign_id": delivery.campaign_id,
+            "delivery_id": delivery.id,
+            "worker_id": self.worker_id,
+            **fields,
+        }
 
     def _elapsed_ms(self, started: float) -> int:
         return max(0, int((self.clock.monotonic() - started) * 1000))

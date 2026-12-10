@@ -8,23 +8,291 @@ The requirements are in [`DRAFT-PLAN-SPEC.md`](DRAFT-PLAN-SPEC.md). The design a
 
 **Status:** Phases 0–5 are done: CSV import, sending, retries with backoff, suppression, progress tracking, the completion webhook and graceful degradation. Phase 6 (Postgres, migrations, Docker, a separate worker process) is next.
 
+**Contents:** [1. How it works](#1-how-it-works) · [2. Prerequisites](#2-prerequisites) · [3. Install](#3-install) · [4. Start the service](#4-start-the-service) · [5. Send a campaign (walkthrough)](#5-send-a-campaign-walkthrough) · [6. Configuration](#6-configuration) · [7. Operating notes](#7-operating-notes) · [8. API reference (prefix `/api/v1`)](#8-api-reference-prefix-apiv1) · [9. Development](#9-development)
+
 ---
 
-## 1. Prerequisites
+## 1. How it works
+
+### Components
+
+The API and the delivery worker run in one process and share one database. The database is also the work queue: every recipient of a campaign becomes a row in `deliveries`, and the worker claims rows from that table. A restart therefore loses no work, and progress can be read from any process.
+
+```mermaid
+flowchart LR
+    subgraph Client["Browser web app"]
+        UI["Upload CSV + message"]
+        VIEW["Progress view<br/>(EventSource)"]
+    end
+
+    subgraph Service["email-notification-service (one process)"]
+        API["FastAPI routes<br/>lists · campaigns · events · health"]
+        IMP["CSV importer<br/>validate · dedupe"]
+        SVC["Campaign service<br/>fan-out · progress · cancel"]
+        subgraph Worker["Delivery worker"]
+            DSP["Dispatcher<br/>claim · screen · send · record"]
+            RL["Rate limiter<br/>token bucket"]
+            CB["Circuit breaker"]
+        end
+        NOTIF["Completion notifier<br/>webhook + retries"]
+    end
+
+    DB[("SQLite<br/>lists · recipients · campaigns<br/>deliveries (queue) · attempts · suppressions")]
+    PROV["Email provider<br/>console or SMTP"]
+    HOOK["Client webhook<br/>callback_url"]
+
+    UI -- "POST /lists, /campaigns, /campaigns:send" --> API
+    VIEW -- "GET /campaigns/{id}/events (SSE)" --> API
+    API --> IMP --> DB
+    API --> SVC --> DB
+    API -- "read progress" --> DB
+    DSP <-- "claim / record results" --> DB
+    DSP --> RL --> CB --> PROV
+    DSP -- "campaign finished" --> NOTIF
+    NOTIF -- "POST campaign.finished" --> HOOK
+```
+
+### Data model
+
+```mermaid
+erDiagram
+    RECIPIENT_LISTS ||--o{ RECIPIENTS : contains
+    RECIPIENT_LISTS ||--o{ CAMPAIGNS : "is sent by"
+    CAMPAIGNS ||--o{ DELIVERIES : "fans out to"
+    RECIPIENTS ||--o{ DELIVERIES : receives
+    DELIVERIES ||--o{ DELIVERY_ATTEMPTS : "logs each try"
+
+    RECIPIENT_LISTS {
+        string id PK
+        string name
+        int valid_count
+        int invalid_count
+        int duplicate_count
+    }
+    RECIPIENTS {
+        int id PK
+        string list_id FK
+        string email "unique per list"
+        string name
+        json extra
+    }
+    CAMPAIGNS {
+        string id PK
+        string list_id FK
+        string subject
+        text body
+        string status
+        string callback_url
+        string idempotency_key "unique"
+        datetime completion_notified_at
+    }
+    DELIVERIES {
+        int id PK
+        string campaign_id FK
+        int recipient_id FK
+        string email
+        string status
+        int attempts
+        datetime next_attempt_at
+        datetime lease_expires_at
+        string locked_by
+        string last_error
+    }
+    DELIVERY_ATTEMPTS {
+        int id PK
+        int delivery_id FK
+        int attempt_no
+        string outcome
+        string error
+    }
+    SUPPRESSIONS {
+        string email PK
+        string reason
+    }
+```
+
+`SUPPRESSIONS` is keyed by address, not linked to any one campaign. An address that fails permanently (for example, "550 unknown user") is skipped by every later campaign.
+
+### Sending a campaign, end to end
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor U as User
+    participant B as Browser app
+    participant A as API
+    participant D as Database
+    participant W as Delivery worker
+    participant P as Email provider
+    participant N as Notifier
+    participant H as Client webhook
+
+    U->>B: Choose CSV, type message
+    B->>A: POST /api/v1/campaigns:send (file, body, subject, callback_url)
+    A->>A: Parse and validate CSV, drop duplicates
+    A->>D: Insert list and recipients
+    A->>D: Insert campaign (QUEUED) and one PENDING delivery per recipient
+    A-->>B: 202 Accepted (id, status, links)
+
+    B->>A: GET /campaigns/{id}/events (EventSource)
+    A->>D: Count deliveries by status
+    A-->>B: event: progress (0%)
+
+    loop Until no delivery is due
+        W->>D: Claim a batch (SENDING, with lease)
+        W->>P: Send each message
+        P-->>W: Accepted
+        W->>D: Mark DELIVERED, log attempt
+        A->>D: Count deliveries by status (every SSE_INTERVAL_SECONDS)
+        A-->>B: event: progress (only when something changed)
+    end
+
+    W->>D: No active deliveries left, mark campaign COMPLETED
+    A-->>B: event: completed, then the stream closes
+    W-)N: Campaign finished
+    N->>D: Claim the right to notify (at most once)
+    N->>H: POST campaign.finished (retried on failure)
+    H-->>N: 200 OK
+    N->>D: webhook_status = SENT
+```
+
+### Inside one worker batch
+
+Each step of `Dispatcher.run_once()`: recover crashed work, claim a batch, apply suppression rules, then send under the rate limiter and the circuit breaker.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant W as Dispatcher
+    participant D as Database
+    participant RL as Rate limiter
+    participant CB as Circuit breaker
+    participant P as Email provider
+
+    W->>D: Reap expired leases (crashed worker): back to RETRYING, or FAILED
+    W->>CB: How many may I claim? (0 if open, 1 if half-open)
+    W->>D: Claim due deliveries: UPDATE ... RETURNING, status SENDING, lease
+    W->>D: Screen: suppression list, delivered within window, duplicates
+    Note over W,D: Screened-out rows become SUPPRESSED. Duplicates are released untouched.
+
+    loop Each remaining delivery (WORKER_CONCURRENCY at a time)
+        W->>RL: Acquire a token
+        W->>CB: Allowed to send?
+        alt Circuit open or shutting down
+            W->>D: Release the row (no attempt used)
+        else Allowed
+            W->>P: Send message
+            alt Accepted
+                P-->>W: Message id
+                W->>CB: Record success
+                W->>D: DELIVERED, log attempt
+            else Transient error (timeout, 4xx, connection refused)
+                P-->>W: Error
+                W->>CB: Record failure (may open the circuit)
+                W->>D: RETRYING at now + backoff, or FAILED if out of attempts
+            else Permanent error (5xx for this recipient)
+                P-->>W: Error
+                W->>CB: Record success (the provider is up)
+                W->>D: FAILED, add address to suppressions
+            end
+        end
+    end
+
+    W->>D: Finalize campaigns with no active deliveries
+```
+
+### Delivery lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING: campaign created
+    PENDING --> SENDING: claimed with a lease
+    RETRYING --> SENDING: next_attempt_at reached
+    SENDING --> DELIVERED: provider accepted
+    SENDING --> RETRYING: transient error, attempts left
+    SENDING --> FAILED: permanent error, or out of attempts
+    SENDING --> SUPPRESSED: on suppression list, or inside window
+    SENDING --> PENDING: released - circuit open, shutdown, duplicate
+    SENDING --> RETRYING: lease expired - worker crashed
+    PENDING --> CANCELLED: campaign cancelled
+    RETRYING --> CANCELLED: campaign cancelled
+    DELIVERED --> [*]
+    FAILED --> [*]
+    SUPPRESSED --> [*]
+    CANCELLED --> [*]
+```
+
+A released row goes back to `PENDING`, or to `RETRYING` if it has already used an attempt. Releasing never uses an attempt. An expired lease does use one, so a message that keeps crashing the worker eventually fails instead of looping forever.
+
+### Campaign lifecycle and circuit breaker
+
+```mermaid
+stateDiagram-v2
+    [*] --> QUEUED: POST /campaigns
+    QUEUED --> PROCESSING: first delivery claimed
+    PROCESSING --> COMPLETED: no active deliveries, none failed
+    PROCESSING --> COMPLETED_WITH_FAILURES: no active deliveries, some failed
+    QUEUED --> CANCELLED: POST cancel
+    PROCESSING --> CANCELLED: POST cancel
+    COMPLETED --> [*]
+    COMPLETED_WITH_FAILURES --> [*]
+    CANCELLED --> [*]
+```
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> Closed
+    Closed --> Open: N consecutive transient failures
+    Open --> HalfOpen: CIRCUIT_BREAKER_RESET_SECONDS elapsed
+    HalfOpen --> Closed: probe send succeeded
+    HalfOpen --> Open: probe send failed
+```
+
+While the circuit is open, the worker claims nothing. Queued deliveries wait with their attempts intact, the API keeps accepting work, and `/ready` reports `degraded`.
+
+### Graceful shutdown
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant OS as Ctrl+C / SIGTERM
+    participant L as App lifespan
+    participant W as Delivery worker
+    participant D as Database
+    participant N as Notifier
+
+    OS->>L: Shutdown
+    L->>W: stop()
+    W->>W: Stop starting new sends
+    alt In-flight sends finish within SHUTDOWN_GRACE_SECONDS
+        W-->>L: Loop exits
+    else Grace period exceeded
+        L->>W: Cancel
+    end
+    W->>D: Release every row this worker still holds (back to PENDING / RETRYING)
+    L->>N: Wait for pending webhooks, then close
+    L->>D: Dispose connections
+    Note over D: The next start continues from the queue
+```
+
+---
+
+## 2. Prerequisites
 
 - **[uv](https://docs.astral.sh/uv/)** (tested with 0.6). uv installs Python 3.13 (pinned in `.python-version`) and all dependencies, so you don't need a system Python.
 - `curl` for the examples below.
 
 No database server is needed: the service uses SQLite and creates `data/email_service.db` on first start.
 
-## 2. Install
+## 3. Install
 
 ```bash
 uv sync                  # creates .venv with runtime + dev dependencies
 cp .env.example .env     # optional: every setting has a default; edit .env to change them
 ```
 
-## 3. Start the service
+## 4. Start the service
 
 The API and the delivery worker run in **one process**. The worker starts with the app and stops when it shuts down.
 
@@ -79,7 +347,7 @@ SMTP_PASSWORD=...
 SEND_RATE_PER_SECOND=5   # stay under your provider's rate limit
 ```
 
-## 4. Send a campaign (walkthrough)
+## 5. Send a campaign (walkthrough)
 
 These steps use a sample list at `data/recipients.csv`. The `data/` folder is in `.gitignore`, so create the file if it isn't there:
 
@@ -170,7 +438,7 @@ Add `callback_url` when creating the campaign (a form field for `campaigns:send`
 - **Retries:** network errors, 5xx, 408 and 429 are retried with backoff. The result is shown as `webhook_status` (`SENT` / `FAILED`) on the campaign.
 - **Signing:** if `WEBHOOK_SECRET` is set, the body is signed. The receiver should check that `X-Signature-SHA256` equals `hex(HMAC_SHA256(secret, raw_body))`.
 
-## 5. Configuration
+## 6. Configuration
 
 All settings are environment variables (or `.env`) loaded by `src/email_service/config.py`. [`.env.example`](.env.example) lists every variable with its default. Invalid values stop the service at startup with a clear error. These are the settings you're most likely to change:
 
@@ -186,7 +454,7 @@ All settings are environment variables (or `.env`) loaded by `src/email_service/
 | `WORKER_ENABLED` | `true` | Set to `false` to run the API only: campaigns are queued but nothing is sent |
 | `MAX_CSV_BYTES` / `MAX_RECIPIENTS_PER_LIST` | 5 MiB / 50 000 | Upload limits |
 
-## 6. Operating notes
+## 7. Operating notes
 
 - **Reset all data:** stop the service and delete the database, `rm data/email_service.db*`. It's recreated on the next start.
 - **Delivery statuses:**
@@ -215,7 +483,7 @@ All settings are environment variables (or `.env`) loaded by `src/email_service/
 | `422` on upload | No email column, no valid address, or a file that isn't UTF-8. The response lists rejected rows with reasons |
 | `413` on upload | The file is larger than `MAX_CSV_BYTES`, or has more than `MAX_RECIPIENTS_PER_LIST` valid addresses |
 
-## 7. API reference (prefix `/api/v1`)
+## 8. API reference (prefix `/api/v1`)
 
 The full schema is in the Swagger UI at `/docs`.
 
@@ -235,7 +503,7 @@ The full schema is in the Swagger UI at `/docs`.
 - Sending is at-least-once. If the process dies after the provider accepted a message but before the result was saved, that message is retried, so the recipient can get it twice.
 - `callback_url` can point anywhere. In production, restrict webhook destinations to prevent server-side request forgery (SSRF).
 
-## 8. Development
+## 9. Development
 
 ```bash
 uv run pytest                                   # all tests (~5s); never sends real email

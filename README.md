@@ -13,7 +13,7 @@ The requirements are in [`DRAFT-PLAN-SPEC.md`](DRAFT-PLAN-SPEC.md). The design a
 ```bash
 uv sync                                          # install runtime + dev dependencies
 cp .env.example .env                             # optional: adjust settings
-uv run uvicorn email_service.main:app --reload   # http://127.0.0.1:8000/health, docs at /docs
+uv run uvicorn email_service.main:create_app --factory --reload   # http://127.0.0.1:8000/health, docs at /docs
 ```
 
 ## Development

@@ -8,7 +8,9 @@ import pytest
 from fastapi import FastAPI
 
 from email_service.config import Settings, get_settings
+from email_service.container import Container
 from email_service.main import create_app
+from tests.fakes import FakeClock
 
 
 @pytest.fixture(autouse=True)
@@ -30,8 +32,19 @@ def settings(tmp_path: Path) -> Settings:
 
 
 @pytest.fixture
-def app(settings: Settings) -> FastAPI:
-    return create_app(settings)
+def clock() -> FakeClock:
+    return FakeClock()
+
+
+@pytest.fixture
+def app(settings: Settings, clock: FakeClock) -> FastAPI:
+    return create_app(settings, clock=clock)
+
+
+@pytest.fixture
+def container(app: FastAPI) -> Container:
+    c: Container = app.state.container
+    return c
 
 
 @pytest.fixture

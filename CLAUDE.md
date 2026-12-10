@@ -14,7 +14,7 @@ Tooling is `uv` with Python 3.13 (`.python-version`). The package uses the src l
 
 ```bash
 uv sync                                                    # install deps (incl. dev group)
-uv run uvicorn email_service.main:app --reload             # run API (+ in-process worker)
+uv run uvicorn email_service.main:create_app --factory --reload             # run API (+ in-process worker)
 uv run pytest                                              # all tests
 uv run pytest tests/unit/test_config.py::test_get_settings_is_cached   # single test
 uv run pytest -k config                                    # by keyword

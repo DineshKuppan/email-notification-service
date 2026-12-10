@@ -4,7 +4,7 @@ Source requirements: `DRAFT-PLAN-SPEC.md`. This is a small bulk-email product. A
 addresses and a plain-text message. The service sends the message to every address, reports progress, and tells
 the client when the job is done.
 
-Status: **Phase 0 done** (scaffolding, config, `/health`). Next: Phase 1. Each phase ends with passing tests and is reviewed before the next one starts.
+Status: **Phases 0–1 done.** Next: Phase 2. Each phase ends with passing tests and is reviewed before the next one starts.
 
 ---
 
@@ -158,7 +158,7 @@ Each phase is one reviewable change. The suite (`uv run pytest`) and `uv run ruf
 - Add the app factory and `/health`, and fill in the README.
 - **Tests:** settings load from env and overrides; `/health` returns 200.
 
-### Phase 1: Persistence and CSV import
+### Phase 1: Persistence and CSV import ✅
 - Add the ORM models, session factory with SQLite pragmas, and `create_all` on startup (Alembic comes in Phase 6).
 - Add the CSV importer (streaming, validation, dedupe, limits) and `POST /lists`, `GET /lists/{id}`, `GET /lists/{id}/recipients`.
 - **Tests:** valid, invalid, duplicate, no-header, BOM, oversize and empty CSVs; the right rows are stored; counts in the response.

@@ -11,27 +11,37 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
-from email_service.api.routes import health, lists
+from email_service.api.routes import campaigns, health, lists
 from email_service.clock import Clock
 from email_service.config import Settings, get_settings
 from email_service.container import build_container
 from email_service.logging_config import configure_logging
+from email_service.providers.base import EmailSender
 
 logger = logging.getLogger(__name__)
 
 
-def create_app(settings: Settings | None = None, *, clock: Clock | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    *,
+    clock: Clock | None = None,
+    sender: EmailSender | None = None,
+) -> FastAPI:
     settings = settings or get_settings()
     configure_logging(settings)
-    container = build_container(settings, clock=clock)
+    container = build_container(settings, clock=clock, sender=sender)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         logger.info("starting email-notification-service (env=%s)", settings.app_env)
         await container.db.create_all()
+        if settings.worker_enabled:
+            container.worker.start()
         try:
             yield
         finally:
+            await container.worker.stop()
+            await container.sender.close()
             await container.db.dispose()
             logger.info("stopped email-notification-service")
 
@@ -41,4 +51,5 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
     app.dependency_overrides[get_settings] = lambda: settings
     app.include_router(health.router)
     app.include_router(lists.router, prefix=settings.api_prefix)
+    app.include_router(campaigns.router, prefix=settings.api_prefix)
     return app

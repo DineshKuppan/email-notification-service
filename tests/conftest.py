@@ -10,7 +10,7 @@ from fastapi import FastAPI
 from email_service.config import Settings, get_settings
 from email_service.container import Container
 from email_service.main import create_app
-from tests.fakes import FakeClock
+from tests.fakes import FakeClock, MockSender
 
 
 @pytest.fixture(autouse=True)
@@ -37,8 +37,13 @@ def clock() -> FakeClock:
 
 
 @pytest.fixture
-def app(settings: Settings, clock: FakeClock) -> FastAPI:
-    return create_app(settings, clock=clock)
+def sender() -> MockSender:
+    return MockSender()
+
+
+@pytest.fixture
+def app(settings: Settings, clock: FakeClock, sender: MockSender) -> FastAPI:
+    return create_app(settings, clock=clock, sender=sender)
 
 
 @pytest.fixture

@@ -1,0 +1,146 @@
+from __future__ import annotations
+
+from typing import Annotated
+
+from fastapi import APIRouter, File, Form, Header, HTTPException, Response, UploadFile, status
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from pydantic import ValidationError
+
+from email_service.api.deps import ClockDep, SessionDep, SettingsDep
+from email_service.api.schemas import (
+    CampaignContent,
+    CampaignCreate,
+    CampaignOut,
+    ImportErrorOut,
+)
+from email_service.api.uploads import import_csv, import_error_response
+from email_service.config import Settings
+from email_service.services import campaigns as svc
+from email_service.services.csv_importer import CsvImportError
+
+router = APIRouter(prefix="/campaigns", tags=["campaigns"])
+
+IdempotencyKey = Annotated[
+    str | None,
+    Header(
+        alias="Idempotency-Key",
+        max_length=255,
+        description="Repeat a create safely: the same key returns the original campaign.",
+    ),
+]
+
+
+def _check_body_length(content: CampaignContent, settings: Settings) -> None:
+    if len(content.body) > settings.max_body_chars:
+        raise RequestValidationError(
+            [
+                {
+                    "type": "string_too_long",
+                    "loc": ("body", "body"),
+                    "msg": f"body must be at most {settings.max_body_chars} characters",
+                    "input": None,
+                }
+            ]
+        )
+
+
+def _request(
+    content: CampaignContent, list_id: str, settings: Settings, key: str | None
+) -> svc.CampaignRequest:
+    return svc.CampaignRequest(
+        list_id=list_id,
+        subject=content.subject or settings.default_subject,
+        body=content.body,
+        callback_url=str(content.callback_url) if content.callback_url else None,
+        idempotency_key=key or None,
+    )
+
+
+async def _accepted(
+    session: SessionDep, settings: Settings, campaign_id: str, created: bool, response: Response
+) -> CampaignOut:
+    progress = await svc.get_progress(session, campaign_id)
+    out = CampaignOut.from_progress(progress, api_prefix=settings.api_prefix)
+    response.status_code = status.HTTP_202_ACCEPTED if created else status.HTTP_200_OK
+    response.headers["Location"] = out.links["self"]
+    return out
+
+
+@router.post(
+    "",
+    response_model=CampaignOut,
+    status_code=status.HTTP_202_ACCEPTED,
+    responses={200: {"description": "Idempotent replay: the campaign already exists"}},
+)
+async def create_campaign(
+    payload: CampaignCreate,
+    response: Response,
+    session: SessionDep,
+    settings: SettingsDep,
+    clock: ClockDep,
+    idempotency_key: IdempotencyKey = None,
+) -> CampaignOut:
+    """Queue a plain-text message for every recipient of an imported list."""
+    _check_body_length(payload, settings)
+    try:
+        campaign, created = await svc.create_campaign(
+            session,
+            _request(payload, payload.list_id, settings, idempotency_key),
+            now=clock.now(),
+        )
+    except svc.ListNotFound as exc:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Recipient list not found.") from exc
+    return await _accepted(session, settings, campaign.id, created, response)
+
+
+@router.post(
+    ":send",
+    response_model=CampaignOut,
+    status_code=status.HTTP_202_ACCEPTED,
+    responses={413: {"model": ImportErrorOut}, 422: {"model": ImportErrorOut}},
+)
+async def import_and_send(
+    response: Response,
+    session: SessionDep,
+    settings: SettingsDep,
+    clock: ClockDep,
+    file: Annotated[UploadFile, File(description="CSV with an 'email' column")],
+    body: Annotated[str, Form()],
+    subject: Annotated[str | None, Form()] = None,
+    callback_url: Annotated[str | None, Form()] = None,
+    list_name: Annotated[str | None, Form(max_length=255)] = None,
+    idempotency_key: IdempotencyKey = None,
+) -> CampaignOut | JSONResponse:
+    """One call for the web app: import the CSV and queue the message to every address."""
+    try:
+        content = CampaignContent(body=body, subject=subject, callback_url=callback_url or None)
+    except ValidationError as exc:
+        raise RequestValidationError(exc.errors(include_url=False)) from exc
+    _check_body_length(content, settings)
+
+    if idempotency_key:
+        existing = await svc.find_by_idempotency_key(session, idempotency_key)
+        if existing is not None:
+            return await _accepted(session, settings, existing.id, False, response)
+
+    try:
+        rlist, _ = await import_csv(
+            session=session, settings=settings, clock=clock, file=file, name=list_name
+        )
+    except CsvImportError as exc:
+        return import_error_response(exc)
+    campaign, created = await svc.create_campaign(
+        session, _request(content, rlist.id, settings, idempotency_key), now=clock.now()
+    )
+    return await _accepted(session, settings, campaign.id, created, response)
+
+
+@router.get("/{campaign_id}", response_model=CampaignOut)
+async def get_campaign(campaign_id: str, session: SessionDep, settings: SettingsDep) -> CampaignOut:
+    """Progress of a campaign: status, per-status counts and percent complete."""
+    try:
+        progress = await svc.get_progress(session, campaign_id)
+    except svc.CampaignNotFound as exc:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Campaign not found.") from exc
+    return CampaignOut.from_progress(progress, api_prefix=settings.api_prefix)

@@ -4,7 +4,7 @@ Source requirements: `DRAFT-PLAN-SPEC.md`. This is a small bulk-email product. A
 addresses and a plain-text message. The service sends the message to every address, reports progress, and tells
 the client when the job is done.
 
-Status: **Phases 0–1 done.** Next: Phase 2. Each phase ends with passing tests and is reviewed before the next one starts.
+Status: **Phases 0–2 done.** Next: Phase 3. Each phase ends with passing tests and is reviewed before the next one starts.
 
 ---
 
@@ -163,7 +163,7 @@ Each phase is one reviewable change. The suite (`uv run pytest`) and `uv run ruf
 - Add the CSV importer (streaming, validation, dedupe, limits) and `POST /lists`, `GET /lists/{id}`, `GET /lists/{id}/recipients`.
 - **Tests:** valid, invalid, duplicate, no-header, BOM, oversize and empty CSVs; the right rows are stored; counts in the response.
 
-### Phase 2: Campaigns and basic sending
+### Phase 2: Campaigns and basic sending ✅
 - Add `POST /campaigns` (with an `Idempotency-Key`), delivery fan-out, and `POST /campaigns:send`.
 - Add the `EmailSender` protocol with the console and SMTP senders.
 - Add the worker: claim batch → send → mark `DELIVERED`/`FAILED`, started and stopped from the lifespan hook, with a semaphore for concurrency.

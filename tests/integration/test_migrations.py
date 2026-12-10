@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import os
+import sys
 from typing import Any
 
 import pytest
@@ -90,3 +93,24 @@ async def test_pre_migration_database_missing_required_column_fails(db: Database
 def test_baseline_is_the_first_revision() -> None:
     script = ScriptDirectory.from_config(alembic_config())
     assert script.get_base() == BASELINE_REVISION
+
+
+async def test_migrate_cli(database_url: str) -> None:
+    """`python -m email_service.migrate` brings an empty database to head and exits 0."""
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-m",
+        "email_service.migrate",
+        env={**os.environ, "DATABASE_URL": database_url, "APP_ENV": "test"},
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    _, err = await asyncio.wait_for(proc.communicate(), timeout=60)
+    assert proc.returncode == 0, err.decode()
+    assert "migrations applied" in err.decode()
+
+    db = Database(database_url)
+    try:
+        assert await run(db, current_revision) == head_revision()
+    finally:
+        await db.dispose()

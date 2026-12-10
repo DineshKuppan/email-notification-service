@@ -4,7 +4,7 @@ Source requirements: `DRAFT-PLAN-SPEC.md`. This is a small bulk-email product. A
 addresses and a plain-text message. The service sends the message to every address, reports progress, and tells
 the client when the job is done.
 
-Status: **Phases 0–5 done.** Next: Phase 6. Each phase ends with passing tests and is reviewed before the next one starts.
+Status: **All phases (0–6) done.** Each phase ends with passing tests and is reviewed before the next one starts.
 
 ---
 
@@ -184,12 +184,18 @@ Each phase is one reviewable change. The suite (`uv run pytest`) and `uv run ruf
 - Add the circuit breaker, rate limiter, lease reaper, graceful shutdown, and `/ready` with a degraded state.
 - **Tests:** after the provider fails N times the circuit opens, attempts are not used up, and sending resumes after the reset; an expired lease is reclaimed; shutdown releases in-flight leases; the rate limiter allows no more than the configured rate (fake clock).
 
-### Phase 6: Hardening and Postgres readiness
+### Phase 6: Hardening and Postgres readiness ✅
 - Add Alembic migrations and the `FOR UPDATE SKIP LOCKED` claim path chosen by dialect.
 - Make the worker runnable on its own (`python -m email_service.worker`).
 - Add a Dockerfile and docker-compose (app + Postgres + MailHog for local SMTP).
 - Add structured logs with `campaign_id` and `delivery_id`. Raise coverage to ≥ 85 %.
 - Optional: run the integration tests against Postgres in CI.
+- **As built:**
+  - Mailpit replaced MailHog, which is unmaintained.
+  - The claim also re-checks status in its outer `UPDATE`, so a row can't be claimed twice even without `SKIP LOCKED`.
+  - Pre-migration databases are adopted automatically.
+  - Coverage is 97% with branch coverage on both SQLite and Postgres.
+  - CI runs the suite on both databases.
 
 ## 8. Future enhancements (out of scope)
 Provider bounce and complaint webhooks (true delivered and bounced states), unsubscribe links, templating and

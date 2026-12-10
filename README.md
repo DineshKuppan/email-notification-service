@@ -6,7 +6,7 @@ and notifies the client when the campaign is done.
 
 The requirements are in [`DRAFT-PLAN-SPEC.md`](DRAFT-PLAN-SPEC.md). The design and phased roadmap are in [`PLAN.md`](PLAN.md).
 
-**Status:** Phases 0–5 are done: CSV import, sending, retries with backoff, suppression, progress tracking, the completion webhook and graceful degradation. Phase 6 (Postgres, migrations, Docker, a separate worker process) is next.
+**Status:** All planned phases (0–6) are done: CSV import, sending, retries with backoff, suppression, progress tracking, the completion webhook, graceful degradation, Alembic migrations, PostgreSQL, standalone workers, Docker, and structured logs.
 
 **Contents:** [1. How it works](#1-how-it-works) · [2. Prerequisites](#2-prerequisites) · [3. Install](#3-install) · [4. Start the service](#4-start-the-service) · [5. Send a campaign (walkthrough)](#5-send-a-campaign-walkthrough) · [6. Simulating delivery failures](#6-simulating-delivery-failures) · [7. Configuration](#7-configuration) · [8. Operating notes](#8-operating-notes) · [9. API reference (prefix `/api/v1`)](#9-api-reference-prefix-apiv1) · [10. Development](#10-development)
 
@@ -16,7 +16,7 @@ The requirements are in [`DRAFT-PLAN-SPEC.md`](DRAFT-PLAN-SPEC.md). The design a
 
 ### Components
 
-The API and the delivery worker run in one process and share one database. The database is also the work queue: every recipient of a campaign becomes a row in `deliveries`, and the worker claims rows from that table. A restart therefore loses no work, and progress can be read from any process.
+By default the API and the delivery worker run in one process. For more throughput, run the API with the worker turned off, plus any number of standalone worker processes against PostgreSQL ([Run with Docker Compose](#run-with-docker-compose)). Every process shares one database, which is also the work queue: every recipient of a campaign becomes a row in `deliveries`, and the worker claims rows from that table. A restart therefore loses no work, and progress can be read from any process.
 
 ```mermaid
 flowchart LR
@@ -25,7 +25,7 @@ flowchart LR
         VIEW["Progress view<br/>(EventSource)"]
     end
 
-    subgraph Service["email-notification-service (one process)"]
+    subgraph Service["email-notification-service (API + worker in one process, or N worker processes)"]
         API["FastAPI routes<br/>lists · campaigns · events · health"]
         IMP["CSV importer<br/>validate · dedupe"]
         SVC["Campaign service<br/>fan-out · progress · cancel"]
@@ -37,7 +37,7 @@ flowchart LR
         NOTIF["Completion notifier<br/>webhook + retries"]
     end
 
-    DB[("SQLite<br/>lists · recipients · campaigns<br/>deliveries (queue) · attempts · suppressions")]
+    DB[("SQLite or PostgreSQL<br/>lists · recipients · campaigns<br/>deliveries (queue) · attempts · suppressions")]
     PROV["Email provider<br/>console or SMTP"]
     HOOK["Client webhook<br/>callback_url"]
 
@@ -283,8 +283,9 @@ sequenceDiagram
 
 - **[uv](https://docs.astral.sh/uv/)** (tested with 0.6). uv installs Python 3.13 (pinned in `.python-version`) and all dependencies, so you don't need a system Python.
 - `curl` for the examples below.
+- Optional: **Docker** with Compose, to run the full stack (PostgreSQL, API, workers, Mailpit).
 
-No database server is needed: the service uses SQLite and creates `data/email_service.db` on first start.
+No database server is needed for local development: the service uses SQLite and creates `data/email_service.db` on first start. Schema migrations run automatically at startup.
 
 ## 3. Install
 
@@ -295,7 +296,7 @@ cp .env.example .env     # optional: every setting has a default; edit .env to c
 
 ## 4. Start the service
 
-The API and the delivery worker run in **one process**. The worker starts with the app and stops when it shuts down.
+For local development, the API and the delivery worker run in **one process**. The worker starts with the app and stops when it shuts down.
 
 ```bash
 uv run uvicorn email_service.main:create_app --factory --reload
@@ -311,6 +312,48 @@ Notes:
 - Add `--port 9000` to use another port, and leave out `--reload` outside development.
 - Use **one** uvicorn process (the default). Several would each run a worker. That is safe, because claiming work is atomic, but SQLite handles one writer at a time.
 - Stop with `Ctrl+C`. Shutdown is graceful: sends already in progress get up to `SHUTDOWN_GRACE_SECONDS` to finish, and everything else goes back to the queue. The next start picks up where it stopped.
+
+### Run with Docker Compose
+
+`docker-compose.yml` runs the production-shaped stack:
+- **PostgreSQL 17.**
+- **A one-off `migrate` step.**
+- **The API** with its built-in worker turned off.
+- **Two `worker` replicas.**
+- **[Mailpit](https://mailpit.axllent.org/)** as the SMTP server, so every message is caught and shown in a web UI instead of being sent.
+
+```bash
+docker compose up --build -d
+open http://localhost:8000/docs        # API
+open http://localhost:8025             # Mailpit: every email the workers sent
+docker compose logs -f worker          # JSON logs
+docker compose up -d --scale worker=4  # more workers; claims are atomic, nothing is sent twice
+docker compose down -v                 # stop and delete the database volume
+```
+
+Set `API_PORT` / `MAILPIT_UI_PORT` to use other host ports. On some Colima setups, uv cannot reach the network inside `docker build`. The Dockerfile therefore installs the locked, hash-checked dependencies with pip, and builds work there too.
+
+### Run the API and workers separately (without Docker)
+
+```bash
+export DATABASE_URL=postgresql+asyncpg://user:pass@localhost:5432/email_service
+uv run python -m email_service.migrate                     # apply migrations once
+AUTO_MIGRATE=false WORKER_ENABLED=false \
+  uv run uvicorn email_service.main:create_app --factory   # API only
+AUTO_MIGRATE=false uv run python -m email_service.worker    # run one per terminal / container
+```
+
+Workers stop gracefully on `SIGTERM` or `Ctrl+C`. With SQLite, keep the single-process mode, because SQLite allows one writer at a time.
+
+### Database migrations
+
+The schema is managed with Alembic (`src/email_service/migrations/`). Startup applies pending migrations when `AUTO_MIGRATE=true` (the default). A database file created before migrations existed is adopted automatically.
+
+```bash
+uv run alembic current                                    # revision of the database in DATABASE_URL
+uv run alembic revision --autogenerate -m "add a column"  # after changing db/models.py
+uv run alembic upgrade head
+```
 
 ### Choosing how email is sent
 
@@ -538,19 +581,21 @@ All settings are environment variables (or `.env`) loaded by `src/email_service/
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `DATABASE_URL` | `sqlite+aiosqlite:///./data/email_service.db` | Database location |
+| `DATABASE_URL` | `sqlite+aiosqlite:///./data/email_service.db` | Database location. PostgreSQL: `postgresql+asyncpg://user:pass@host:5432/db` |
+| `AUTO_MIGRATE` | `true` | Apply migrations at startup. Set `false` when `python -m email_service.migrate` runs as a separate step |
+| `LOG_FORMAT` | `text` | `json` writes one JSON object per line, with `campaign_id`, `delivery_id`, `worker_id`, `attempt` and `outcome` fields |
 | `EMAIL_PROVIDER` | `console` | `console`, `smtp`, or `simulated` (failure scenarios; refused when `APP_ENV=prod`) |
 | `SEND_RATE_PER_SECOND` | `20` | Maximum messages handed to the provider per second |
 | `RETRY_MAX_ATTEMPTS` | `5` | Attempts before a delivery is marked `FAILED` |
 | `RETRY_BASE_DELAY_SECONDS` / `RETRY_MAX_DELAY_SECONDS` | `2` / `300` | Exponential backoff: `min(base·2^(n-1), max)` ± `RETRY_JITTER_RATIO` |
 | `SUPPRESSION_WINDOW_SECONDS` | `86400` | Don't email an address again within this window, across all campaigns. `0` turns it off |
 | `CIRCUIT_BREAKER_FAILURE_THRESHOLD` / `CIRCUIT_BREAKER_RESET_SECONDS` | `5` / `30` | Pause sending after this many consecutive failures, for this long |
-| `WORKER_ENABLED` | `true` | Set to `false` to run the API only: campaigns are queued but nothing is sent |
+| `WORKER_ENABLED` | `true` | Set to `false` to run the API only. Campaigns are queued, and standalone workers (`python -m email_service.worker`) send them |
 | `MAX_CSV_BYTES` / `MAX_RECIPIENTS_PER_LIST` | 5 MiB / 50 000 | Upload limits |
 
 ## 8. Operating notes
 
-- **Reset all data:** stop the service and delete the database, `rm data/email_service.db*`. It's recreated on the next start.
+- **Reset all data:** stop the service and delete the database, `rm data/email_service.db*`. It's recreated, and migrated, on the next start. With Docker: `docker compose down -v`.
 - **Delivery statuses:**
   - `PENDING`: queued.
   - `SENDING`: being sent now.
@@ -563,6 +608,7 @@ All settings are environment variables (or `.env`) loaded by `src/email_service/
 - **Readiness (`/ready`):**
   - `ok`: everything is healthy.
   - `degraded` (still 200): the API works but sending is paused, because the provider circuit is open or the worker isn't running. Queued work waits and continues on its own.
+  - With separate worker processes, the API's `/ready` shows `worker: disabled`, and it can't see the workers' circuit breakers. Watch the workers' logs, or the age of `PENDING`/`RETRYING` deliveries, instead.
   - `unavailable` (503): the database can't be reached.
 - **Database busy:** if the database is temporarily busy, API calls return `503` with `Retry-After: 5` instead of an error page.
 
@@ -600,11 +646,17 @@ The full schema is in the Swagger UI at `/docs`.
 ## 10. Development
 
 ```bash
-uv run pytest                                   # all tests (~5s); never sends real email
+uv run pytest                                   # all tests (~10s); never sends real email
 uv run pytest tests/unit -q                     # unit tests only
 uv run pytest -k suppression                    # by keyword
 uv run pytest tests/integration/test_degradation.py::test_failed_probe_reopens_circuit
 uv run ruff check . && uv run ruff format --check .
 uv run mypy                                     # strict type check
+uv run pytest --cov                             # coverage with branches; fails under 85%
 scripts/run_failure_flow.sh                     # live server + Postman CLI failure flow (~7s)
+
+# The whole suite against PostgreSQL (the public schema is reset before every test):
+TEST_DATABASE_URL=postgresql+asyncpg://user:pass@localhost:5432/ens_test uv run pytest
 ```
+
+CI (`.github/workflows/ci.yml`) runs lint and types, the suite on SQLite and on PostgreSQL 17, and a Docker build.

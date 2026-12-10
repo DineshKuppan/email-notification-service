@@ -9,6 +9,7 @@ from sqlalchemy import func, select, update
 
 from email_service.config import Settings
 from email_service.container import Container
+from email_service.db import repositories as repo
 from email_service.db.models import Campaign, Delivery, RecipientList
 from email_service.main import create_app
 from email_service.providers.base import PermanentProviderError
@@ -495,3 +496,41 @@ async def test_same_list_can_be_used_by_several_campaigns(
     assert len(ids) == 3
     await drain(container)
     assert sorted(e.body for e in sender.sent) == ["msg 0", "msg 1", "msg 2"]
+
+
+@pytest.mark.parametrize(("body", "expected"), [("same", 200), ("different", 409)])
+async def test_idempotency_race_resolved_by_unique_constraint(
+    client: httpx.AsyncClient,
+    container: Container,
+    monkeypatch: pytest.MonkeyPatch,
+    body: str,
+    expected: int,
+) -> None:
+    """Two requests with one key race past the lookup; the unique index decides the winner."""
+    list_id = await import_list(client, ["a@example.com"])
+    headers = {"Idempotency-Key": "race"}
+    winner = await client.post(
+        f"{API}/campaigns", json={"list_id": list_id, "body": "same"}, headers=headers
+    )
+    assert winner.status_code == 202
+
+    real_lookup = repo.get_campaign_by_idempotency_key
+    calls = 0
+
+    async def racing_lookup(session, key):  # type: ignore[no-untyped-def]
+        nonlocal calls
+        calls += 1
+        # First lookup (before insert) misses, as if the winner had not committed yet.
+        return None if calls == 1 else await real_lookup(session, key)
+
+    monkeypatch.setattr(repo, "get_campaign_by_idempotency_key", racing_lookup)
+    loser = await client.post(
+        f"{API}/campaigns", json={"list_id": list_id, "body": body}, headers=headers
+    )
+    assert calls == 2  # the insert hit the unique index, then the winner was looked up
+    assert loser.status_code == expected
+    if expected == 200:
+        assert loser.json()["id"] == winner.json()["id"]
+    else:
+        assert loser.json()["campaign_id"] == winner.json()["id"]
+    assert await campaign_count(container) == 1

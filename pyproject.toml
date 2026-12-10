@@ -58,3 +58,16 @@ strict = true
 plugins = ["pydantic.mypy"]
 mypy_path = "src"
 packages = ["email_service"]
+
+[tool.coverage.run]
+source = ["email_service"]
+branch = true
+# SQLAlchemy's asyncio layer runs code inside greenlets; without this, lines after DB awaits
+# are reported as missed. "subprocess" also measures `python -m email_service.worker` in tests.
+concurrency = ["greenlet", "thread"]
+patch = ["subprocess"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+fail_under = 85

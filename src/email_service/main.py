@@ -10,7 +10,9 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 import httpx
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, status
+from fastapi.responses import JSONResponse
+from sqlalchemy.exc import OperationalError
 
 from email_service.api.routes import campaigns, events, health, lists
 from email_service.clock import Clock
@@ -54,6 +56,18 @@ def create_app(
     app.state.settings = settings
     app.state.container = container
     app.dependency_overrides[get_settings] = lambda: settings
+
+    @app.exception_handler(OperationalError)
+    async def database_unavailable(request: Request, exc: OperationalError) -> JSONResponse:
+        # e.g. SQLite "database is locked" past busy_timeout, or Postgres connection loss.
+        # Tell the client to retry rather than returning an opaque 500.
+        logger.warning("database unavailable during %s %s: %s", request.method, request.url, exc)
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"detail": "The service is temporarily unavailable. Please retry."},
+            headers={"Retry-After": "5"},
+        )
+
     app.include_router(health.router)
     app.include_router(lists.router, prefix=settings.api_prefix)
     app.include_router(campaigns.router, prefix=settings.api_prefix)

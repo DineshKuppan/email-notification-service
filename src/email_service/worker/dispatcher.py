@@ -34,6 +34,8 @@ from email_service.providers.base import (
     ProviderError,
 )
 from email_service.worker.backoff import backoff_delay
+from email_service.worker.circuit_breaker import CircuitBreaker, CircuitState
+from email_service.worker.rate_limiter import TokenBucket
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +67,8 @@ class Dispatcher:
         clock: Clock,
         worker_id: str | None = None,
         on_campaign_finished: CampaignFinishedHook | None = None,
+        breaker: CircuitBreaker | None = None,
+        rate_limiter: TokenBucket | None = None,
         rand: Callable[[], float] = random.random,
     ) -> None:
         self.settings = settings
@@ -73,12 +77,61 @@ class Dispatcher:
         self.clock = clock
         self.worker_id = worker_id or default_worker_id()
         self.on_campaign_finished = on_campaign_finished
+        self.breaker = breaker or CircuitBreaker(
+            failure_threshold=settings.circuit_breaker_failure_threshold,
+            reset_timeout=settings.circuit_breaker_reset_seconds,
+            clock=clock,
+        )
+        self.rate_limiter = rate_limiter or TokenBucket(
+            rate=settings.send_rate_per_second, clock=clock
+        )
         self._rand = rand
         self._semaphore = asyncio.Semaphore(settings.worker_concurrency)
+        self._stopping = False
+
+    # --- lifecycle ---------------------------------------------------------------------------
+
+    def request_stop(self) -> None:
+        """Stop starting new sends. Sends already in progress finish; the rest are released."""
+        self._stopping = True
+
+    def resume(self) -> None:
+        self._stopping = False
+
+    async def release_held(self) -> int:
+        """Return every row this worker still holds to the queue (shutdown, after cancellation)."""
+        async with self.db.session() as session:
+            n = await repo.release_deliveries(
+                session, worker_id=self.worker_id, now=self.clock.now()
+            )
+            await session.commit()
+        if n:
+            logger.info("released %d claimed deliveries back to the queue", n)
+        return n
+
+    def batch_limit(self) -> int:
+        """How many rows to claim now.
+
+        Zero while the circuit is open, one probe when half-open. Otherwise WORKER_BATCH_SIZE,
+        capped so that the rate limiter lets the whole batch start within half the lease;
+        otherwise leases could expire on rows that are merely waiting for a token.
+        """
+        state = self.breaker.state
+        if state is CircuitState.OPEN or self._stopping:
+            return 0
+        if state is CircuitState.HALF_OPEN:
+            return 1
+        s = self.settings
+        lease_budget = int(s.send_rate_per_second * s.sending_lease_seconds / 2)
+        return max(1, min(s.worker_batch_size, lease_budget))
 
     async def run_once(self) -> int:
         """Claim and process one batch. Returns the number of deliveries claimed."""
-        claimed = await self._claim()
+        await self._reap_expired_leases()
+        limit = self.batch_limit()
+        if limit == 0:
+            return 0
+        claimed = await self._claim(limit)
         if not claimed:
             return 0
         campaign_ids = {d.campaign_id for d in claimed}
@@ -136,13 +189,25 @@ class Dispatcher:
             await session.commit()
         return out
 
-    async def _claim(self) -> list[ClaimedDelivery]:
+    async def _reap_expired_leases(self) -> None:
+        async with self.db.session() as session:
+            campaign_ids = await repo.reclaim_expired_leases(
+                session,
+                now=self.clock.now(),
+                max_attempts=self.settings.retry_max_attempts,
+            )
+            await session.commit()
+        if campaign_ids:
+            logger.warning("reclaimed expired leases in campaigns %s", sorted(campaign_ids))
+            await self._finalize(campaign_ids)
+
+    async def _claim(self, limit: int) -> list[ClaimedDelivery]:
         now = self.clock.now()
         async with self.db.session() as session:
             claimed = await repo.claim_due_deliveries(
                 session,
                 now=now,
-                limit=self.settings.worker_batch_size,
+                limit=limit,
                 lease_until=now + timedelta(seconds=self.settings.sending_lease_seconds),
                 worker_id=self.worker_id,
             )
@@ -155,7 +220,23 @@ class Dispatcher:
 
     async def _process(self, delivery: ClaimedDelivery, campaign: Campaign) -> None:
         async with self._semaphore:
+            if not self._stopping:
+                await self.rate_limiter.acquire()
+            # Re-check after waiting: the circuit may have opened, or shutdown begun, meanwhile.
+            if self._stopping or not self.breaker.allow():
+                await self._release(delivery)
+                return
             await self._send(delivery, campaign)
+
+    async def _release(self, delivery: ClaimedDelivery) -> None:
+        async with self.db.session() as session:
+            await repo.release_deliveries(
+                session,
+                worker_id=self.worker_id,
+                now=self.clock.now(),
+                delivery_ids=[delivery.id],
+            )
+            await session.commit()
 
     async def _send(self, delivery: ClaimedDelivery, campaign: Campaign) -> None:
         attempt_no = delivery.attempts + 1
@@ -169,6 +250,7 @@ class Dispatcher:
         try:
             result = await self.sender.send(email)
         except PermanentProviderError as exc:
+            self.breaker.record_success()  # the provider answered: it is up
             await self._on_permanent_failure(delivery, attempt_no, exc, self._elapsed_ms(started))
             return
         except Exception as exc:
@@ -176,9 +258,11 @@ class Dispatcher:
             # (bounded by RETRY_MAX_ATTEMPTS) than to fail outright, and must not kill the loop.
             if not isinstance(exc, ProviderError):
                 logger.exception("unexpected error sending delivery %s", delivery.id)
+            self.breaker.record_failure()
             await self._on_transient_failure(delivery, attempt_no, exc, self._elapsed_ms(started))
             return
 
+        self.breaker.record_success()
         async with self.db.session() as session:
             await repo.record_attempt(
                 session,

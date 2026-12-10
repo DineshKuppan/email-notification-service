@@ -4,7 +4,7 @@ Source requirements: `DRAFT-PLAN-SPEC.md`. This is a small bulk-email product. A
 addresses and a plain-text message. The service sends the message to every address, reports progress, and tells
 the client when the job is done.
 
-Status: **Phases 0–4 done.** Next: Phase 5. Each phase ends with passing tests and is reviewed before the next one starts.
+Status: **Phases 0–5 done.** Next: Phase 6. Each phase ends with passing tests and is reviewed before the next one starts.
 
 ---
 
@@ -180,7 +180,7 @@ Each phase is one reviewable change. The suite (`uv run pytest`) and `uv run ruf
 - Add the completion webhook with retry and the sent-once guard, and the cancel endpoint.
 - **Tests:** counts are correct mid-run; the SSE stream sends `progress` events and then `completed`; the webhook is called once (mocked `httpx` transport); a webhook failure leaves the campaign `COMPLETED`.
 
-### Phase 5: Graceful degradation
+### Phase 5: Graceful degradation ✅
 - Add the circuit breaker, rate limiter, lease reaper, graceful shutdown, and `/ready` with a degraded state.
 - **Tests:** after the provider fails N times the circuit opens, attempts are not used up, and sending resumes after the reset; an expired lease is reclaimed; shutdown releases in-flight leases; the rate limiter allows no more than the configured rate (fake clock).
 

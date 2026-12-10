@@ -94,6 +94,9 @@ class Settings(BaseSettings):
     def _check_consistency(self) -> Settings:
         if self.retry_max_delay_seconds < self.retry_base_delay_seconds:
             raise ValueError("RETRY_MAX_DELAY_SECONDS must be >= RETRY_BASE_DELAY_SECONDS")
+        if self.sending_lease_seconds <= self.provider_timeout_seconds:
+            # Otherwise a slow-but-successful send could be reclaimed and sent twice.
+            raise ValueError("SENDING_LEASE_SECONDS must be > PROVIDER_TIMEOUT_SECONDS")
         return self
 
     @property

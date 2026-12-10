@@ -417,6 +417,35 @@ async def release_deliveries(
     return int(result.rowcount)  # type: ignore[attr-defined]
 
 
+async def reclaim_expired_leases(
+    session: AsyncSession, *, now: datetime, max_attempts: int
+) -> set[str]:
+    """Recover rows whose worker died (or hung) mid-send.
+
+    We cannot know whether the message went out, so the lost attempt counts: the row goes back
+    to RETRYING, or to FAILED if that was its last attempt. Counting it bounds the damage a
+    "poison" message that crashes the worker can do. Returns the affected campaign ids (a row
+    that became FAILED may have been the campaign's last active one).
+    """
+    exhausted = Delivery.attempts + 1 >= max_attempts
+    result = await session.execute(
+        update(Delivery)
+        .where(Delivery.status == DeliveryStatus.SENDING, Delivery.lease_expires_at < now)
+        .values(
+            status=case((exhausted, DeliveryStatus.FAILED), else_=DeliveryStatus.RETRYING),
+            attempts=Delivery.attempts + 1,
+            lease_expires_at=None,
+            locked_by=None,
+            next_attempt_at=now,
+            last_error="lease expired: the worker stopped or timed out mid-send",
+            updated_at=now,
+        )
+        .returning(Delivery.campaign_id)
+        .execution_options(synchronize_session=False)
+    )
+    return set(result.scalars())
+
+
 # --- Suppression --------------------------------------------------------------------------------
 
 

@@ -29,6 +29,7 @@ class DeliveryWorker:
         if self.running:
             return
         self._stopping.clear()
+        self.dispatcher.resume()
         self._task = asyncio.create_task(self._run(), name="delivery-worker")
         logger.info("delivery worker %s started", self.dispatcher.worker_id)
 
@@ -50,6 +51,7 @@ class DeliveryWorker:
         if task is None:
             return
         self._stopping.set()
+        self.dispatcher.request_stop()
         done, _ = await asyncio.wait({task}, timeout=self.shutdown_grace)
         if not done:
             logger.warning("worker did not finish within %.1fs; cancelling", self.shutdown_grace)
@@ -57,4 +59,9 @@ class DeliveryWorker:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
         self._task = None
+        try:
+            await self.dispatcher.release_held()
+        except Exception:
+            # Not fatal: leases expire and the reaper recovers the rows on the next start.
+            logger.exception("could not release held deliveries on shutdown")
         logger.info("delivery worker %s stopped", self.dispatcher.worker_id)

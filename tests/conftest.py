@@ -28,6 +28,8 @@ def settings(tmp_path: Path) -> Settings:
         app_env="test",
         database_url=f"sqlite+aiosqlite:///{tmp_path / 'test.db'}",
         worker_enabled=False,
+        # Effectively unlimited so the rate limiter never advances the fake clock by itself.
+        send_rate_per_second=1_000_000,
     )
 
 

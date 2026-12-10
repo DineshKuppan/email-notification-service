@@ -8,22 +8,47 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import socket
 import uuid
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 from datetime import timedelta
 
 from email_service.clock import Clock
 from email_service.config import Settings
 from email_service.db import repositories as repo
-from email_service.db.models import AttemptOutcome, Campaign, CampaignStatus, DeliveryStatus
+from email_service.db.models import (
+    AttemptOutcome,
+    Campaign,
+    CampaignStatus,
+    DeliveryStatus,
+    SuppressionReason,
+)
 from email_service.db.repositories import ClaimedDelivery
 from email_service.db.session import Database
-from email_service.providers.base import EmailSender, OutgoingEmail, ProviderError
+from email_service.providers.base import (
+    EmailSender,
+    OutgoingEmail,
+    PermanentProviderError,
+    ProviderError,
+)
+from email_service.worker.backoff import backoff_delay
 
 logger = logging.getLogger(__name__)
 
 CampaignFinishedHook = Callable[[str, CampaignStatus], Awaitable[None]]
+
+SUPPRESSED_LIST_REASON = "address is on the suppression list"
+SUPPRESSED_WINDOW_REASON = "address already received a message within the suppression window"
+
+
+@dataclass
+class _Screened:
+    to_send: list[ClaimedDelivery] = field(default_factory=list)
+    on_list: list[int] = field(default_factory=list)
+    in_window: list[int] = field(default_factory=list)
+    deferred: list[int] = field(default_factory=list)
 
 
 def default_worker_id() -> str:
@@ -40,6 +65,7 @@ class Dispatcher:
         clock: Clock,
         worker_id: str | None = None,
         on_campaign_finished: CampaignFinishedHook | None = None,
+        rand: Callable[[], float] = random.random,
     ) -> None:
         self.settings = settings
         self.db = db
@@ -47,6 +73,7 @@ class Dispatcher:
         self.clock = clock
         self.worker_id = worker_id or default_worker_id()
         self.on_campaign_finished = on_campaign_finished
+        self._rand = rand
         self._semaphore = asyncio.Semaphore(settings.worker_concurrency)
 
     async def run_once(self) -> int:
@@ -55,12 +82,59 @@ class Dispatcher:
         if not claimed:
             return 0
         campaign_ids = {d.campaign_id for d in claimed}
+        screened = await self._screen(claimed)
         async with self.db.session() as session:
             campaigns = await repo.get_campaigns(session, campaign_ids)
 
-        await asyncio.gather(*(self._process(d, campaigns[d.campaign_id]) for d in claimed))
+        await asyncio.gather(
+            *(self._process(d, campaigns[d.campaign_id]) for d in screened.to_send)
+        )
         await self._finalize(campaign_ids)
         return len(claimed)
+
+    async def _screen(self, claimed: list[ClaimedDelivery]) -> _Screened:
+        """Apply suppression rules to a freshly claimed batch, before anything is sent.
+
+        - on the suppression list -> SUPPRESSED
+        - delivered to within SUPPRESSION_WINDOW_SECONDS (any campaign) -> SUPPRESSED
+        - same address twice in one batch -> the later rows are released, untouched, so they
+          are re-checked once the first send has a result (it might fail and need retrying).
+        """
+        now = self.clock.now()
+        emails = {d.email for d in claimed}
+        window = self.settings.suppression_window_seconds
+        out = _Screened()
+        async with self.db.session() as session:
+            on_list = await repo.suppressed_emails(session, emails)
+            recent: set[str] = set()
+            if window > 0:
+                recent = await repo.recently_delivered_emails(
+                    session, emails - on_list, since=now - timedelta(seconds=window)
+                )
+            seen: set[str] = set()
+            for d in claimed:
+                if d.email in on_list:
+                    out.on_list.append(d.id)
+                elif d.email in recent:
+                    out.in_window.append(d.id)
+                elif window > 0 and d.email in seen:
+                    out.deferred.append(d.id)
+                else:
+                    seen.add(d.email)
+                    out.to_send.append(d)
+
+            for ids, reason in (
+                (out.on_list, SUPPRESSED_LIST_REASON),
+                (out.in_window, SUPPRESSED_WINDOW_REASON),
+            ):
+                await repo.mark_suppressed(
+                    session, ids, worker_id=self.worker_id, reason=reason, now=now
+                )
+            await repo.release_deliveries(
+                session, worker_id=self.worker_id, now=now, delivery_ids=out.deferred
+            )
+            await session.commit()
+        return out
 
     async def _claim(self) -> list[ClaimedDelivery]:
         now = self.clock.now()
@@ -94,13 +168,15 @@ class Dispatcher:
         started = self.clock.monotonic()
         try:
             result = await self.sender.send(email)
-        except ProviderError as exc:
-            await self._on_failure(delivery, attempt_no, exc, self._elapsed_ms(started))
+        except PermanentProviderError as exc:
+            await self._on_permanent_failure(delivery, attempt_no, exc, self._elapsed_ms(started))
             return
         except Exception as exc:
-            # A bug or an unexpected library error must not kill the worker loop.
-            logger.exception("unexpected error sending delivery %s", delivery.id)
-            await self._on_failure(delivery, attempt_no, exc, self._elapsed_ms(started))
+            # TransientProviderError, and anything unexpected: an unknown error is safer to retry
+            # (bounded by RETRY_MAX_ATTEMPTS) than to fail outright, and must not kill the loop.
+            if not isinstance(exc, ProviderError):
+                logger.exception("unexpected error sending delivery %s", delivery.id)
+            await self._on_transient_failure(delivery, attempt_no, exc, self._elapsed_ms(started))
             return
 
         async with self.db.session() as session:
@@ -117,11 +193,18 @@ class Dispatcher:
             )
             await session.commit()
 
-    async def _on_failure(
-        self, delivery: ClaimedDelivery, attempt_no: int, exc: Exception, duration_ms: int
+    async def _on_permanent_failure(
+        self,
+        delivery: ClaimedDelivery,
+        attempt_no: int,
+        exc: PermanentProviderError,
+        duration_ms: int,
     ) -> None:
-        error = f"{type(exc).__name__}: {exc}"[:2000]
-        logger.warning("delivery %s to %s failed: %s", delivery.id, delivery.email, error)
+        error = _describe(exc)
+        now = self.clock.now()
+        logger.warning(
+            "delivery %s to %s failed permanently: %s", delivery.id, delivery.email, error
+        )
         async with self.db.session() as session:
             await repo.record_attempt(
                 session,
@@ -130,9 +213,61 @@ class Dispatcher:
                 attempt_no=attempt_no,
                 outcome=AttemptOutcome.PERMANENT_ERROR,
                 new_status=DeliveryStatus.FAILED,
-                now=self.clock.now(),
+                now=now,
                 duration_ms=duration_ms,
                 error=error,
+            )
+            if exc.suppress:
+                await repo.add_suppression(
+                    session,
+                    delivery.email,
+                    reason=SuppressionReason.PERMANENT_FAILURE,
+                    detail=error,
+                    now=now,
+                )
+            await session.commit()
+
+    async def _on_transient_failure(
+        self, delivery: ClaimedDelivery, attempt_no: int, exc: Exception, duration_ms: int
+    ) -> None:
+        s = self.settings
+        error = _describe(exc)
+        now = self.clock.now()
+        next_attempt_at = None
+        if attempt_no >= s.retry_max_attempts:
+            new_status = DeliveryStatus.FAILED
+            error = f"{error} (gave up after {attempt_no} attempts)"
+            logger.warning("delivery %s to %s failed: %s", delivery.id, delivery.email, error)
+        else:
+            new_status = DeliveryStatus.RETRYING
+            delay = backoff_delay(
+                attempt_no,
+                base=s.retry_base_delay_seconds,
+                maximum=s.retry_max_delay_seconds,
+                jitter_ratio=s.retry_jitter_ratio,
+                rand=self._rand,
+            )
+            next_attempt_at = now + timedelta(seconds=delay)
+            logger.info(
+                "delivery %s to %s attempt %d failed (%s); retrying in %.1fs",
+                delivery.id,
+                delivery.email,
+                attempt_no,
+                error,
+                delay,
+            )
+        async with self.db.session() as session:
+            await repo.record_attempt(
+                session,
+                delivery_id=delivery.id,
+                worker_id=self.worker_id,
+                attempt_no=attempt_no,
+                outcome=AttemptOutcome.TRANSIENT_ERROR,
+                new_status=new_status,
+                now=now,
+                duration_ms=duration_ms,
+                error=error,
+                next_attempt_at=next_attempt_at,
             )
             await session.commit()
 
@@ -150,3 +285,7 @@ class Dispatcher:
 
     def _elapsed_ms(self, started: float) -> int:
         return max(0, int((self.clock.monotonic() - started) * 1000))
+
+
+def _describe(exc: Exception) -> str:
+    return f"{type(exc).__name__}: {exc}"[:2000]

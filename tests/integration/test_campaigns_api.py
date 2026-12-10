@@ -129,17 +129,22 @@ async def test_permanent_failure_marks_campaign_completed_with_failures(
     assert done["percent_complete"] == 100.0
 
 
-async def test_unexpected_sender_exception_does_not_crash_dispatcher(
-    client: httpx.AsyncClient, container: Container, sender: MockSender
+async def test_unexpected_sender_exception_is_retried_not_fatal(
+    client: httpx.AsyncClient, container: Container, sender: MockSender, clock: FakeClock
 ) -> None:
+    container.settings.retry_jitter_ratio = 0
     sender.script("a@example.com", RuntimeError("boom"))
     list_id = await import_list(client, EMAILS)
     created = await create_campaign(client, list_id)
     await drain(container)
+    mid = await get_campaign(client, created["id"])
+    assert (mid["counts"]["delivered"], mid["counts"]["retrying"]) == (2, 1)
+
+    clock.advance(container.settings.retry_base_delay_seconds)
+    await drain(container)
     done = await get_campaign(client, created["id"])
-    assert done["counts"]["delivered"] == 2
-    assert done["counts"]["failed"] == 1
-    assert done["status"] == "COMPLETED_WITH_FAILURES"
+    assert done["status"] == "COMPLETED"
+    assert sender.attempts["a@example.com"] == 2
 
 
 async def test_batches_respect_batch_size(

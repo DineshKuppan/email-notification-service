@@ -4,7 +4,7 @@ Source requirements: `DRAFT-PLAN-SPEC.md`. This is a small bulk-email product. A
 addresses and a plain-text message. The service sends the message to every address, reports progress, and tells
 the client when the job is done.
 
-Status: **Phases 0–2 done.** Next: Phase 3. Each phase ends with passing tests and is reviewed before the next one starts.
+Status: **Phases 0–3 done.** Next: Phase 4. Each phase ends with passing tests and is reviewed before the next one starts.
 
 ---
 
@@ -170,7 +170,7 @@ Each phase is one reviewable change. The suite (`uv run pytest`) and `uv run ruf
 - Finalize the campaign once nothing is left to do.
 - **Tests:** a mock sender receives every address once; a repeated idempotency key returns the same campaign; the campaign reaches `COMPLETED`.
 
-### Phase 3: Retries, backoff and suppression
+### Phase 3: Retries, backoff and suppression ✅
 - Classify errors as transient or permanent. Add `backoff.py`, the `RETRYING` state, the `delivery_attempts` audit rows, and the max-attempts limit.
 - Add the suppression list and the time-window check (applied at claim time, so it also covers campaigns created earlier).
 - **Tests:** backoff values and cap (table-driven, with the clock injected); transient errors then success leave `DELIVERED` with `attempts = 3`; a permanent error gives `FAILED` and adds a suppression row; the window marks the second campaign's rows `SUPPRESSED`; window `0` disables it.

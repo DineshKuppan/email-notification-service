@@ -6,7 +6,9 @@ from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
-from sqlalchemy import func, insert, literal, select, update
+from sqlalchemy import case, func, insert, literal, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from email_service.db.models import (
@@ -19,6 +21,8 @@ from email_service.db.models import (
     DeliveryStatus,
     Recipient,
     RecipientList,
+    Suppression,
+    SuppressionReason,
 )
 from email_service.services.csv_importer import ParseResult
 
@@ -278,3 +282,112 @@ async def record_attempt(
         )
     )
     return bool(result.rowcount)  # type: ignore[attr-defined]
+
+
+async def mark_suppressed(
+    session: AsyncSession,
+    delivery_ids: Collection[int],
+    *,
+    worker_id: str,
+    reason: str,
+    now: datetime,
+) -> None:
+    if not delivery_ids:
+        return
+    await session.execute(
+        update(Delivery)
+        .where(
+            Delivery.id.in_(delivery_ids),
+            Delivery.status == DeliveryStatus.SENDING,
+            Delivery.locked_by == worker_id,
+        )
+        .values(
+            status=DeliveryStatus.SUPPRESSED,
+            lease_expires_at=None,
+            locked_by=None,
+            last_error=reason,
+            updated_at=now,
+        )
+        .execution_options(synchronize_session=False)
+    )
+
+
+async def release_deliveries(
+    session: AsyncSession,
+    *,
+    worker_id: str,
+    now: datetime,
+    delivery_ids: Collection[int] | None = None,
+) -> int:
+    """Hand claimed rows back to the queue *without* consuming an attempt.
+
+    Used when the worker defers work it has claimed (duplicate address in a batch, open circuit
+    breaker, shutdown). With ``delivery_ids=None`` releases everything this worker holds.
+    """
+    stmt = update(Delivery).where(
+        Delivery.status == DeliveryStatus.SENDING, Delivery.locked_by == worker_id
+    )
+    if delivery_ids is not None:
+        if not delivery_ids:
+            return 0
+        stmt = stmt.where(Delivery.id.in_(delivery_ids))
+    result = await session.execute(
+        stmt.values(
+            status=case(
+                (Delivery.attempts > 0, DeliveryStatus.RETRYING),
+                else_=DeliveryStatus.PENDING,
+            ),
+            lease_expires_at=None,
+            locked_by=None,
+            next_attempt_at=now,
+            updated_at=now,
+        ).execution_options(synchronize_session=False)
+    )
+    return int(result.rowcount)  # type: ignore[attr-defined]
+
+
+# --- Suppression --------------------------------------------------------------------------------
+
+
+async def add_suppression(
+    session: AsyncSession,
+    email: str,
+    *,
+    reason: SuppressionReason,
+    detail: str | None,
+    now: datetime,
+) -> None:
+    """Insert into the suppression list; a no-op if the address is already there."""
+    values = {"email": email, "reason": reason, "detail": detail, "created_at": now}
+    dialect = _dialect(session)
+    if dialect == "sqlite":
+        await session.execute(sqlite_insert(Suppression).values(**values).on_conflict_do_nothing())
+    elif dialect == "postgresql":
+        await session.execute(pg_insert(Suppression).values(**values).on_conflict_do_nothing())
+    elif await session.get(Suppression, email) is None:
+        session.add(Suppression(**values))
+
+
+async def suppressed_emails(session: AsyncSession, emails: Collection[str]) -> set[str]:
+    if not emails:
+        return set()
+    rows = await session.scalars(select(Suppression.email).where(Suppression.email.in_(emails)))
+    return set(rows)
+
+
+async def recently_delivered_emails(
+    session: AsyncSession, emails: Collection[str], *, since: datetime
+) -> set[str]:
+    """Addresses (out of ``emails``) that were sent a message at or after ``since``."""
+    if not emails:
+        return set()
+    rows = await session.scalars(
+        select(Delivery.email)
+        .where(
+            Delivery.email.in_(emails),
+            Delivery.status == DeliveryStatus.DELIVERED,
+            Delivery.sent_at >= since,
+        )
+        .distinct()
+    )
+    return set(rows)

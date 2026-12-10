@@ -8,10 +8,13 @@ via ``get_settings()`` / FastAPI ``Depends`` instead so tests can override it.
 from __future__ import annotations
 
 from functools import lru_cache
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import EmailStr, Field, SecretStr, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import AnyHttpUrl, EmailStr, Field, SecretStr, field_validator, model_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+# Only for local development and tests, never for production (validation refuses it there).
+DEV_SECRET_KEY = "dev-insecure-secret-key-do-not-use-in-prod"
 
 
 class Settings(BaseSettings):
@@ -28,6 +31,23 @@ class Settings(BaseSettings):
     # text: human-readable lines. json: one JSON object per line, for log shippers.
     log_format: Literal["text", "json"] = "text"
     api_prefix: str = "/api/v1"
+    # Absolute base URL the service is reachable at; used to build unsubscribe links in emails.
+    public_base_url: AnyHttpUrl = AnyHttpUrl("http://localhost:8000")
+
+    # --- Security ------------------------------------------------------------
+    # Comma-separated. Clients send `Authorization: Bearer <key>`. Several keys allow rotation.
+    # Empty = no authentication (allowed outside APP_ENV=prod only).
+    api_keys: Annotated[list[SecretStr], NoDecode] = Field(default_factory=list)
+    # Comma-separated browser origins allowed to call the API (CORS), e.g. https://app.example.com
+    cors_allowed_origins: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    # Signs SSE stream tokens and unsubscribe links. Must be stable: changing it invalidates
+    # every unsubscribe link already sent. Required when APP_ENV=prod.
+    secret_key: SecretStr | None = None
+    # Lifetime of the token in the `events` link (EventSource cannot send an Authorization header).
+    events_token_ttl_seconds: int = Field(default=300, ge=10)
+    # Append an unsubscribe line to every message body.
+    # (The List-Unsubscribe headers are always set.)
+    unsubscribe_footer: bool = True
 
     # --- Database ------------------------------------------------------------
     # Swap to "postgresql+asyncpg://user:pass@host/db" once Postgres support lands (Phase 6).
@@ -89,7 +109,24 @@ class Settings(BaseSettings):
     webhook_secret: SecretStr | None = None
     sse_interval_seconds: float = Field(default=1.0, gt=0)
 
-    @field_validator("smtp_username", "smtp_password", "webhook_secret", mode="before")
+    @field_validator("api_keys", "cors_allowed_origins", mode="before")
+    @classmethod
+    def _split_csv(cls, value: object) -> object:
+        if isinstance(value, str):
+            return [part.strip() for part in value.split(",") if part.strip()]
+        return value
+
+    @field_validator("cors_allowed_origins")
+    @classmethod
+    def _check_origins(cls, value: list[str]) -> list[str]:
+        for origin in value:
+            if origin != "*" and not origin.startswith(("http://", "https://")):
+                raise ValueError(f"CORS origin must start with http:// or https://: {origin!r}")
+        return [o.rstrip("/") for o in value]
+
+    @field_validator(
+        "smtp_username", "smtp_password", "webhook_secret", "secret_key", mode="before"
+    )
     @classmethod
     def _blank_is_unset(cls, value: object) -> object:
         # `SMTP_PASSWORD=` in a .env file means "not set", not "empty password".
@@ -103,10 +140,28 @@ class Settings(BaseSettings):
             raise ValueError("RETRY_MAX_DELAY_SECONDS must be >= RETRY_BASE_DELAY_SECONDS")
         if self.email_provider == "simulated" and self.app_env == "prod":
             raise ValueError("EMAIL_PROVIDER=simulated is not allowed when APP_ENV=prod")
+        if self.app_env == "prod":
+            if not self.api_keys:
+                raise ValueError("API_KEYS must be set when APP_ENV=prod")
+            if self.secret_key is None:
+                raise ValueError("SECRET_KEY must be set when APP_ENV=prod")
+            if "*" in self.cors_allowed_origins:
+                raise ValueError("CORS_ALLOWED_ORIGINS=* is not allowed when APP_ENV=prod")
+        if self.secret_key is not None and len(self.secret_key.get_secret_value()) < 32:
+            raise ValueError("SECRET_KEY must be at least 32 characters")
         if self.sending_lease_seconds <= self.provider_timeout_seconds:
             # Otherwise a slow-but-successful send could be reclaimed and sent twice.
             raise ValueError("SENDING_LEASE_SECONDS must be > PROVIDER_TIMEOUT_SECONDS")
         return self
+
+    @property
+    def auth_enabled(self) -> bool:
+        return bool(self.api_keys)
+
+    @property
+    def signing_key(self) -> bytes:
+        secret = self.secret_key.get_secret_value() if self.secret_key else DEV_SECRET_KEY
+        return secret.encode()
 
     @property
     def suppression_enabled(self) -> bool:

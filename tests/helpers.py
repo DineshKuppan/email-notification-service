@@ -50,3 +50,11 @@ async def drain(container: Container, max_batches: int = 100) -> int:
             return total
         total += n
     raise AssertionError("dispatcher did not drain")
+
+
+FOOTER_MARKER = "\n\n--\nTo stop receiving these emails"
+
+
+def campaign_text(body: str) -> str:
+    """The campaign's own text, without the unsubscribe footer added to every message."""
+    return body.split(FOOTER_MARKER, 1)[0]

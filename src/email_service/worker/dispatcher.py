@@ -33,6 +33,7 @@ from email_service.providers.base import (
     PermanentProviderError,
     ProviderError,
 )
+from email_service.services.unsubscribe import unsubscribe_headers, unsubscribe_url, with_footer
 from email_service.worker.backoff import backoff_delay
 from email_service.worker.circuit_breaker import CircuitBreaker, CircuitState
 from email_service.worker.rate_limiter import TokenBucket
@@ -248,12 +249,7 @@ class Dispatcher:
 
     async def _send(self, delivery: ClaimedDelivery, campaign: Campaign) -> None:
         attempt_no = delivery.attempts + 1
-        email = OutgoingEmail(
-            to=delivery.email,
-            sender=str(self.settings.email_from),
-            subject=campaign.subject,
-            body=campaign.body,
-        )
+        email = self._compose(delivery, campaign)
         started = self.clock.monotonic()
         try:
             result = await self.sender.send(email)
@@ -394,6 +390,20 @@ class Dispatcher:
                 )
                 if self.on_campaign_finished is not None:
                     await self.on_campaign_finished(campaign_id, status)
+
+    def _compose(self, delivery: ClaimedDelivery, campaign: Campaign) -> OutgoingEmail:
+        """The message for one recipient, with its own one-click unsubscribe link."""
+        url = unsubscribe_url(self.settings, email=delivery.email, campaign_id=campaign.id)
+        body = (
+            with_footer(campaign.body, url) if self.settings.unsubscribe_footer else campaign.body
+        )
+        return OutgoingEmail(
+            to=delivery.email,
+            sender=str(self.settings.email_from),
+            subject=campaign.subject,
+            body=body,
+            headers=unsubscribe_headers(url),
+        )
 
     def _ctx(self, delivery: ClaimedDelivery, **fields: object) -> dict[str, object]:
         """Structured-log fields for one delivery (top-level keys with LOG_FORMAT=json)."""

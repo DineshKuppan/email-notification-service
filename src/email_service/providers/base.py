@@ -21,6 +21,8 @@ class OutgoingEmail:
     sender: str
     subject: str
     body: str
+    # Extra message headers, e.g. List-Unsubscribe / List-Unsubscribe-Post.
+    headers: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)

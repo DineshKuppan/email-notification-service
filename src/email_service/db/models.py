@@ -78,6 +78,7 @@ class AttemptOutcome(StrEnum):
 class SuppressionReason(StrEnum):
     PERMANENT_FAILURE = "PERMANENT_FAILURE"
     MANUAL = "MANUAL"
+    UNSUBSCRIBED = "UNSUBSCRIBED"
 
 
 def _uuid() -> str:

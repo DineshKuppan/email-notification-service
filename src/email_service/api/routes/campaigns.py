@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Annotated
+import hashlib
+from typing import Annotated, Any
 
 from fastapi import (
     APIRouter,
@@ -24,9 +25,10 @@ from email_service.api.schemas import (
     CampaignOut,
     DeliveryOut,
     DeliveryPage,
+    IdempotencyConflictOut,
     ImportErrorOut,
 )
-from email_service.api.uploads import import_csv, import_error_response
+from email_service.api.uploads import import_csv, import_error_response, read_upload_limited
 from email_service.config import Settings
 from email_service.db import repositories as repo
 from email_service.db.models import CampaignStatus, DeliveryStatus
@@ -40,7 +42,10 @@ IdempotencyKey = Annotated[
     Header(
         alias="Idempotency-Key",
         max_length=255,
-        description="Repeat a create safely: the same key returns the original campaign.",
+        description=(
+            "Repeat a create safely: the same key with the same request returns the original "
+            "campaign (200). Reusing the key with a different request is rejected (409)."
+        ),
     ),
 ]
 
@@ -60,7 +65,11 @@ def _check_body_length(content: CampaignContent, settings: Settings) -> None:
 
 
 def _request(
-    content: CampaignContent, list_id: str, settings: Settings, key: str | None
+    content: CampaignContent,
+    list_id: str,
+    settings: Settings,
+    key: str | None,
+    fingerprint: str | None,
 ) -> svc.CampaignRequest:
     return svc.CampaignRequest(
         list_id=list_id,
@@ -68,7 +77,36 @@ def _request(
         body=content.body,
         callback_url=str(content.callback_url) if content.callback_url else None,
         idempotency_key=key or None,
+        fingerprint=fingerprint,
     )
+
+
+def _content_fields(content: CampaignContent, settings: Settings) -> dict[str, object]:
+    """The validated, normalised message fields that identify a request."""
+    return {
+        "subject": content.subject or settings.default_subject,
+        "body": content.body,
+        "callback_url": str(content.callback_url) if content.callback_url else None,
+    }
+
+
+def _conflict(exc: svc.IdempotencyKeyConflict) -> JSONResponse:
+    body = IdempotencyConflictOut(
+        detail=(
+            "This Idempotency-Key was already used with a different request. "
+            "Use a new key for a new campaign."
+        ),
+        campaign_id=exc.campaign_id,
+    )
+    return JSONResponse(status_code=status.HTTP_409_CONFLICT, content=body.model_dump())
+
+
+_CONFLICT_RESPONSE: dict[int | str, dict[str, Any]] = {
+    409: {
+        "model": IdempotencyConflictOut,
+        "description": "Idempotency-Key already used with a different request",
+    }
+}
 
 
 async def _accepted(
@@ -85,7 +123,10 @@ async def _accepted(
     "",
     response_model=CampaignOut,
     status_code=status.HTTP_202_ACCEPTED,
-    responses={200: {"description": "Idempotent replay: the campaign already exists"}},
+    responses={
+        200: {"description": "Idempotent replay: the campaign already exists"},
+        **_CONFLICT_RESPONSE,
+    },
 )
 async def create_campaign(
     payload: CampaignCreate,
@@ -94,17 +135,22 @@ async def create_campaign(
     settings: SettingsDep,
     clock: ClockDep,
     idempotency_key: IdempotencyKey = None,
-) -> CampaignOut:
+) -> CampaignOut | JSONResponse:
     """Queue a plain-text message for every recipient of an imported list."""
     _check_body_length(payload, settings)
+    fingerprint = svc.request_fingerprint(
+        "POST /campaigns", list_id=payload.list_id, **_content_fields(payload, settings)
+    )
     try:
         campaign, created = await svc.create_campaign(
             session,
-            _request(payload, payload.list_id, settings, idempotency_key),
+            _request(payload, payload.list_id, settings, idempotency_key, fingerprint),
             now=clock.now(),
         )
     except svc.ListNotFound as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Recipient list not found.") from exc
+    except svc.IdempotencyKeyConflict as exc:
+        return _conflict(exc)
     return await _accepted(session, settings, campaign.id, created, response)
 
 
@@ -112,7 +158,12 @@ async def create_campaign(
     ":send",
     response_model=CampaignOut,
     status_code=status.HTTP_202_ACCEPTED,
-    responses={413: {"model": ImportErrorOut}, 422: {"model": ImportErrorOut}},
+    responses={
+        200: {"description": "Idempotent replay: the campaign already exists"},
+        413: {"model": ImportErrorOut},
+        422: {"model": ImportErrorOut},
+        **_CONFLICT_RESPONSE,
+    },
 )
 async def import_and_send(
     response: Response,
@@ -133,20 +184,38 @@ async def import_and_send(
         raise RequestValidationError(exc.errors(include_url=False)) from exc
     _check_body_length(content, settings)
 
-    if idempotency_key:
-        existing = await svc.find_by_idempotency_key(session, idempotency_key)
-        if existing is not None:
-            return await _accepted(session, settings, existing.id, False, response)
-
-    try:
-        rlist, _ = await import_csv(
-            session=session, settings=settings, clock=clock, file=file, name=list_name
-        )
-    except CsvImportError as exc:
-        return import_error_response(exc)
-    campaign, created = await svc.create_campaign(
-        session, _request(content, rlist.id, settings, idempotency_key), now=clock.now()
+    data = await read_upload_limited(file, settings.max_csv_bytes)
+    fingerprint = svc.request_fingerprint(
+        "POST /campaigns:send",
+        file_sha256=hashlib.sha256(data).hexdigest(),
+        list_name=(list_name or "").strip() or None,
+        **_content_fields(content, settings),
     )
+    try:
+        if idempotency_key:
+            # Check before importing, so a replay never creates an orphan list.
+            existing = await svc.find_replay(session, idempotency_key, fingerprint=fingerprint)
+            if existing is not None:
+                return await _accepted(session, settings, existing.id, False, response)
+        try:
+            rlist, _ = await import_csv(
+                session=session,
+                settings=settings,
+                clock=clock,
+                data=data,
+                filename=file.filename,
+                name=list_name,
+            )
+        except CsvImportError as exc:
+            return import_error_response(exc)
+        campaign, created = await svc.create_campaign(
+            session,
+            _request(content, rlist.id, settings, idempotency_key, fingerprint),
+            now=clock.now(),
+        )
+    except svc.IdempotencyKeyConflict as exc:
+        await session.rollback()
+        return _conflict(exc)
     return await _accepted(session, settings, campaign.id, created, response)
 
 

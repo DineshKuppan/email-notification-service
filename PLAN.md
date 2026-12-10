@@ -28,7 +28,7 @@ Status: **Phases 0–5 done.** Next: Phase 6. Each phase ends with passing tests
 
 - **recipient_lists**: `id (uuid)`, `name`, `source_filename`, `total_rows`, `valid_count`, `invalid_count`, `duplicate_count`, `created_at`
 - **recipients**: `id`, `list_id → recipient_lists`, `email` (normalized to lower case), `name` (optional CSV column), `extra (JSON)`, `UNIQUE(list_id, email)`
-- **campaigns**: `id (uuid)`, `list_id`, `subject`, `body (text)`, `status`, `callback_url`, `idempotency_key UNIQUE NULL`, counters (`total`, `delivered`, `failed`, `suppressed`, `retrying`, `pending`), `created_at`, `started_at`, `completed_at`, `completion_notified_at`
+- **campaigns**: `id (uuid)`, `list_id`, `subject`, `body (text)`, `status`, `callback_url`, `idempotency_key UNIQUE NULL`, `request_fingerprint` (reused key + different request → 409), counters (`total`, `delivered`, `failed`, `suppressed`, `retrying`, `pending`), `created_at`, `started_at`, `completed_at`, `completion_notified_at`
 - **deliveries** (the work queue): `id`, `campaign_id`, `recipient_id`, `email`, `status`, `attempts`, `next_attempt_at`, `lease_expires_at`, `last_error`, `provider_message_id`, `sent_at`, `updated_at`, `UNIQUE(campaign_id, recipient_id)`, `INDEX(status, next_attempt_at)`
 - **delivery_attempts** (audit history): `id`, `delivery_id`, `attempt_no`, `outcome`, `error`, `duration_ms`, `created_at`
 - **suppressions**: `email (PK)`, `reason` (`PERMANENT_FAILURE`, `MANUAL`), `created_at`

@@ -84,6 +84,7 @@ erDiagram
         string status
         string callback_url
         string idempotency_key "unique"
+        string request_fingerprint "sha256"
         datetime completion_notified_at
     }
     DELIVERIES {
@@ -394,7 +395,17 @@ curl -s -X POST localhost:8000/api/v1/campaigns \
   -d '{"list_id": "<list-id>", "subject": "Hello", "body": "Hi there!"}'
 ```
 
-`Idempotency-Key` is optional. Sending the same key again returns the original campaign (`200`) instead of creating a duplicate, so a client can safely retry after a timeout.
+`Idempotency-Key` is optional. It makes retrying after a timeout safe:
+
+| Request with a key that was used before | Response |
+|---|---|
+| Same request (same list, body, subject, `callback_url`) | `200` with the original campaign. Nothing new is created or sent |
+| Different request | `409 Conflict` with `{"detail": "…", "campaign_id": "<the key's campaign>"}`. Nothing is created. Use a new key for a new campaign |
+
+- **What counts as the same request:** requests are compared after validation and normalisation. A trimmed subject equals the untrimmed one, an omitted subject equals `DEFAULT_SUBJECT`, and unknown fields are ignored. For `POST /campaigns:send`, the uploaded file's contents and `list_name` count too, and a conflicting upload is not imported.
+- **Across endpoints:** a key used on one create endpoint returns `409` on the other.
+- **No key:** every request creates a new campaign.
+- **Older campaigns:** campaigns created before this check existed have no stored fingerprint, so their keys still replay without comparison.
 
 To keep the campaign id in a shell variable:
 
@@ -487,7 +498,7 @@ PORT=9000 POSTMAN=/path/to/postman scripts/run_failure_flow.sh
 The collection checks the following, in about 7 seconds:
 
 1. **Import:** 7 valid rows, 1 invalid (line 9, `not-an-email`), 1 duplicate.
-2. **`POST /api/v1/campaigns`:** returns `202`, `QUEUED`, 7 recipients and a `Location` header. Replaying it with the same `Idempotency-Key` returns `200` and the same campaign.
+2. **`POST /api/v1/campaigns`:** returns `202`, `QUEUED`, 7 recipients and a `Location` header. Replaying it with the same `Idempotency-Key` returns `200` and the same campaign. Reusing the key with a different body returns `409` and the campaign that owns the key.
 3. **Polling:** the collection polls until the campaign finishes, which ends `COMPLETED_WITH_FAILURES` with 3 delivered and 4 failed.
 4. **Failure reasons:** `?status=FAILED` gives the reason and attempt count for each failure: bounce `550` ×1, reject `554` ×1, down ×5 ("gave up"), crash ×5 (`SimulatedCrash`). `?status=DELIVERED` shows flaky2 needed 3 attempts.
 5. **Event stream:** the progress stream ends with `completed`. Cancelling the finished campaign returns `409`.
@@ -518,7 +529,7 @@ curl -s "localhost:8000/api/v1/campaigns/$CID/deliveries?status=FAILED"     # wh
 | Test file | Covers |
 |---|---|
 | `tests/integration/test_campaign_failure_flows.py` | Every scenario in one campaign: exact status and attempt count for each address, error text, suppression entries, the attempt audit trail and the webhook payload. Also: exact backoff spacing (2, 4, 8, 16 s), an all-bounce list followed by a fully suppressed second campaign, reject not suppressing, a retry budget of 1, flaky recovering on the last allowed attempt, an outage opening the circuit while the API still accepts campaigns, crash, slow, cancelling during retries, and an idempotent replay after failures |
-| `tests/integration/test_campaigns_api.py` | Request edge cases for `POST /api/v1/campaigns`: missing, null or wrongly typed fields, malformed JSON, form-encoded bodies, bad `callback_url` schemes, CR/LF in `subject`, an over-long `Idempotency-Key`, exact length limits for body and subject, Unicode content, unknown fields being ignored, an idempotency key reused with a different payload, and one list used by several campaigns |
+| `tests/integration/test_campaigns_api.py` | Request edge cases for `POST /api/v1/campaigns`: missing, null or wrongly typed fields, malformed JSON, form-encoded bodies, bad `callback_url` schemes, CR/LF in `subject`, an over-long `Idempotency-Key`, exact length limits for body and subject, Unicode content, unknown fields being ignored, and one list used by several campaigns. Idempotency: `409` when a key is reused with a different body, subject, `callback_url`, list or uploaded file, or across endpoints. Equivalent payloads (trimmed or default subject, unknown fields) still replay, a conflict leaves the original replayable, legacy campaigns without a fingerprint still replay, and requests without a key are never deduplicated |
 | `tests/unit/test_simulated_provider.py` | Tag parsing (including look-alikes that must *not* match) and each scenario's error type |
 
 ## 7. Configuration
@@ -574,8 +585,8 @@ The full schema is in the Swagger UI at `/docs`.
 |---|---|
 | `POST /lists` (multipart `file`, `name?`) | Import a CSV. Returns counts and a sample of the rejected rows |
 | `GET /lists/{id}`, `GET /lists/{id}/recipients` | List details and recipients (cursor paging) |
-| `POST /campaigns` (JSON `list_id`, `body`, `subject?`, `callback_url?`; header `Idempotency-Key?`) | Queue the message for every recipient. Returns `202` |
-| `POST /campaigns:send` (multipart `file`, `body`, `subject?`, `callback_url?`, `list_name?`) | Import and send in one call |
+| `POST /campaigns` (JSON `list_id`, `body`, `subject?`, `callback_url?`; header `Idempotency-Key?`) | Queue the message for every recipient. Returns `202`. With a reused `Idempotency-Key`: `200` for the same request, `409` for a different one |
+| `POST /campaigns:send` (multipart `file`, `body`, `subject?`, `callback_url?`, `list_name?`; header `Idempotency-Key?`) | Import and send in one call. Same idempotency rules; the file contents count as part of the request |
 | `GET /campaigns/{id}` | Progress: status, per-status counts, `percent_complete` |
 | `GET /campaigns/{id}/events` | Server-Sent Events: `progress` events, then one `completed` event |
 | `GET /campaigns/{id}/deliveries?status=&limit=&cursor=` | Per-recipient status, attempts and last error |

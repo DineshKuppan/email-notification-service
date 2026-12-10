@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -18,6 +20,26 @@ class ListNotFound(Exception):
     pass
 
 
+class IdempotencyKeyConflict(Exception):
+    """The idempotency key was already used for a request with a different payload."""
+
+    def __init__(self, key: str, campaign_id: str) -> None:
+        super().__init__(key)
+        self.key = key
+        self.campaign_id = campaign_id
+
+
+def request_fingerprint(operation: str, **fields: object) -> str:
+    """Stable SHA-256 over an operation name and its *validated, normalised* fields.
+
+    Including the operation means a key used on one endpoint cannot be replayed on another.
+    """
+    canonical = json.dumps(
+        {"operation": operation, **fields}, sort_keys=True, separators=(",", ":"), default=str
+    )
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
 @dataclass(frozen=True)
 class CampaignRequest:
     list_id: str
@@ -25,10 +47,28 @@ class CampaignRequest:
     body: str
     callback_url: str | None
     idempotency_key: str | None
+    fingerprint: str | None = None
 
 
-async def find_by_idempotency_key(session: AsyncSession, key: str) -> Campaign | None:
-    return await repo.get_campaign_by_idempotency_key(session, key)
+def check_replay(existing: Campaign, *, key: str, fingerprint: str | None) -> Campaign:
+    """Allow an idempotent replay only if it is the same request as the original."""
+    if (
+        existing.request_fingerprint is not None
+        and fingerprint is not None
+        and existing.request_fingerprint != fingerprint
+    ):
+        raise IdempotencyKeyConflict(key, existing.id)
+    return existing
+
+
+async def find_replay(
+    session: AsyncSession, key: str, *, fingerprint: str | None
+) -> Campaign | None:
+    """The campaign this key already created (if any). Raises IdempotencyKeyConflict on mismatch."""
+    existing = await repo.get_campaign_by_idempotency_key(session, key)
+    if existing is None:
+        return None
+    return check_replay(existing, key=key, fingerprint=fingerprint)
 
 
 async def create_campaign(
@@ -36,11 +76,14 @@ async def create_campaign(
 ) -> tuple[Campaign, bool]:
     """Create a campaign and its delivery rows, and commit.
 
-    Returns ``(campaign, created)``. With an ``idempotency_key`` that was already used, returns
-    the existing campaign and ``created=False`` without creating anything.
+    Returns ``(campaign, created)``. With an ``idempotency_key`` that was already used for the
+    same request, returns the existing campaign and ``created=False`` without creating anything.
+    Raises ``IdempotencyKeyConflict`` if the key was used for a different request.
     """
     if request.idempotency_key:
-        existing = await repo.get_campaign_by_idempotency_key(session, request.idempotency_key)
+        existing = await find_replay(
+            session, request.idempotency_key, fingerprint=request.fingerprint
+        )
         if existing is not None:
             return existing, False
 
@@ -55,6 +98,7 @@ async def create_campaign(
         status=CampaignStatus.QUEUED,
         callback_url=request.callback_url,
         idempotency_key=request.idempotency_key,
+        request_fingerprint=request.fingerprint if request.idempotency_key else None,
         total=0,
         created_at=now,
     )
@@ -68,7 +112,8 @@ async def create_campaign(
         existing = await repo.get_campaign_by_idempotency_key(session, request.idempotency_key)
         if existing is None:
             raise
-        return existing, False
+        key = request.idempotency_key
+        return check_replay(existing, key=key, fingerprint=request.fingerprint), False
 
     campaign.total = await repo.fan_out_deliveries(session, campaign, now=now)
     await session.commit()

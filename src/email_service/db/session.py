@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import event, text
+from sqlalchemy import Connection, event, inspect, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -13,6 +14,8 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from email_service.db.models import Base
+
+logger = logging.getLogger(__name__)
 
 
 def _set_sqlite_pragmas(dbapi_conn: Any, _record: Any) -> None:
@@ -51,6 +54,7 @@ class Database:
     async def create_all(self) -> None:
         async with self.engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
+            await conn.run_sync(_add_missing_nullable_columns)
 
     async def ping(self) -> None:
         async with self.engine.connect() as conn:
@@ -58,3 +62,29 @@ class Database:
 
     async def dispose(self) -> None:
         await self.engine.dispose()
+
+
+def _add_missing_nullable_columns(conn: Connection) -> None:
+    """Stop-gap schema upgrade until Alembic lands (PLAN.md Phase 6).
+
+    ``create_all`` creates missing tables but never alters existing ones, so a database file from
+    an older version would lack newly added columns. Add any missing *nullable* column; anything
+    else (new NOT NULL columns, type changes) needs a real migration and fails loudly here.
+    """
+    inspector = inspect(conn)
+    existing_tables = set(inspector.get_table_names())
+    for table in Base.metadata.sorted_tables:
+        if table.name not in existing_tables:
+            continue
+        present = {c["name"] for c in inspector.get_columns(table.name)}
+        for column in table.columns:
+            if column.name in present:
+                continue
+            if not column.nullable:
+                raise RuntimeError(
+                    f"Column {table.name}.{column.name} is missing and NOT NULL; "
+                    "this database needs a migration (or delete it to start fresh)."
+                )
+            ddl = column.type.compile(dialect=conn.dialect)
+            conn.execute(text(f'ALTER TABLE "{table.name}" ADD COLUMN "{column.name}" {ddl}'))
+            logger.warning("added missing column %s.%s", table.name, column.name)

@@ -5,11 +5,11 @@ import asyncio
 import httpx
 import pytest
 from fastapi import FastAPI
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 
 from email_service.config import Settings
 from email_service.container import Container
-from email_service.db.models import Delivery, RecipientList
+from email_service.db.models import Campaign, Delivery, RecipientList
 from email_service.main import create_app
 from email_service.providers.base import PermanentProviderError
 from tests.fakes import FakeClock, MockSender
@@ -341,19 +341,149 @@ async def test_unknown_fields_are_ignored(client: httpx.AsyncClient) -> None:
     assert resp.status_code == 202
 
 
-async def test_idempotency_key_is_bound_to_the_first_request(
-    client: httpx.AsyncClient, container: Container, sender: MockSender
+# --- Idempotency-Key reuse ---------------------------------------------------------------------
+
+
+async def campaign_count(container: Container) -> int:
+    async with container.db.session() as s:
+        return int(await s.scalar(select(func.count()).select_from(Campaign)) or 0)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"body": "a different message"},
+        {"subject": "A different subject"},
+        {"callback_url": "https://hooks.example.com/other"},
+        {"list_id": "__OTHER_LIST__"},
+    ],
+    ids=["body", "subject", "callback_url", "list_id"],
+)
+async def test_key_reused_with_different_payload_is_409(
+    client: httpx.AsyncClient,
+    container: Container,
+    sender: MockSender,
+    change: dict[str, str],
 ) -> None:
-    """Reusing a key with a different payload returns the original campaign unchanged."""
-    first_list = await import_list(client, ["a@example.com"])
-    other_list = await import_list(client, ["b@example.com", "c@example.com"])
+    list_id = await import_list(client, ["a@example.com"])
+    other_list = await import_list(client, ["b@example.com"])
+    original = {
+        "list_id": list_id,
+        "body": "one",
+        "subject": "Hi",
+        "callback_url": "https://hooks.example.com/x",
+    }
     headers = {"Idempotency-Key": "same-key"}
-    first = await create_campaign(client, first_list, body="one", headers=headers)
-    second = await create_campaign(client, other_list, body="two", headers=headers)
-    assert second["id"] == first["id"]
-    assert (second["list_id"], second["total"]) == (first_list, 1)
+    first = await client.post(f"{API}/campaigns", json=original, headers=headers)
+    assert first.status_code == 202
+
+    changed = original | {
+        k: (other_list if v == "__OTHER_LIST__" else v) for k, v in change.items()
+    }
+    resp = await client.post(f"{API}/campaigns", json=changed, headers=headers)
+    assert resp.status_code == 409
+    assert resp.json()["campaign_id"] == first.json()["id"]
+    assert "different request" in resp.json()["detail"]
+    assert await campaign_count(container) == 1
+
+    # The conflict changes nothing: the original request still replays, and only it is sent.
+    replay = await client.post(f"{API}/campaigns", json=original, headers=headers)
+    assert (replay.status_code, replay.json()["id"]) == (200, first.json()["id"])
     await drain(container)
     assert [(e.to, e.body) for e in sender.sent] == [("a@example.com", "one")]
+
+
+@pytest.mark.parametrize(
+    ("first_extra", "second_extra"),
+    [
+        ({"subject": "Hi"}, {"subject": "  Hi  "}),  # trimmed to the same subject
+        ({}, {"subject": "Notification"}),  # omitted subject == explicit default subject
+        ({}, {"subject": "   "}),  # blank subject falls back to the default
+        ({}, {"priority": "high"}),  # unknown fields are ignored, so not part of the request
+    ],
+    ids=["trimmed-subject", "explicit-default", "blank-subject", "unknown-field"],
+)
+async def test_equivalent_payload_replays(
+    client: httpx.AsyncClient,
+    container: Container,
+    first_extra: dict[str, str],
+    second_extra: dict[str, str],
+) -> None:
+    list_id = await import_list(client, ["a@example.com"])
+    headers = {"Idempotency-Key": "k"}
+    base = {"list_id": list_id, "body": "same"}
+    first = await client.post(f"{API}/campaigns", json=base | first_extra, headers=headers)
+    second = await client.post(f"{API}/campaigns", json=base | second_extra, headers=headers)
+    assert (first.status_code, second.status_code) == (202, 200)
+    assert second.json()["id"] == first.json()["id"]
+    assert await campaign_count(container) == 1
+
+
+async def test_key_reused_across_endpoints_is_409(client: httpx.AsyncClient) -> None:
+    list_id = await import_list(client, ["a@example.com"])
+    headers = {"Idempotency-Key": "shared"}
+    first = await client.post(
+        f"{API}/campaigns", json={"list_id": list_id, "body": "Hello"}, headers=headers
+    )
+    assert first.status_code == 202
+    resp = await client.post(
+        f"{API}/campaigns:send",
+        files={"file": ("l.csv", b"a@example.com\n", "text/csv")},
+        data={"body": "Hello"},
+        headers=headers,
+    )
+    assert resp.status_code == 409
+    assert resp.json()["campaign_id"] == first.json()["id"]
+
+
+async def test_one_shot_key_reused_with_different_file_is_409(
+    client: httpx.AsyncClient, container: Container
+) -> None:
+    async def send(csv: bytes, body: str = "Hello") -> httpx.Response:
+        return await client.post(
+            f"{API}/campaigns:send",
+            files={"file": ("l.csv", csv, "text/csv")},
+            data={"body": body},
+            headers={"Idempotency-Key": "upload-1"},
+        )
+
+    first = await send(b"a@example.com\n")
+    assert first.status_code == 202
+    assert (await send(b"a@example.com\n")).status_code == 200
+    for resp in (await send(b"b@example.com\n"), await send(b"a@example.com\n", body="Other")):
+        assert resp.status_code == 409
+        assert resp.json()["campaign_id"] == first.json()["id"]
+    async with container.db.session() as s:
+        # Conflicting uploads were not imported.
+        assert await s.scalar(select(func.count()).select_from(RecipientList)) == 1
+
+
+async def test_legacy_campaign_without_fingerprint_still_replays(
+    client: httpx.AsyncClient, container: Container
+) -> None:
+    """Campaigns created before fingerprints existed keep the old replay behaviour."""
+    list_id = await import_list(client, ["a@example.com"])
+    headers = {"Idempotency-Key": "legacy"}
+    first = await client.post(
+        f"{API}/campaigns", json={"list_id": list_id, "body": "one"}, headers=headers
+    )
+    async with container.db.session() as s:
+        await s.execute(update(Campaign).values(request_fingerprint=None))
+        await s.commit()
+    resp = await client.post(
+        f"{API}/campaigns", json={"list_id": list_id, "body": "two"}, headers=headers
+    )
+    assert (resp.status_code, resp.json()["id"]) == (200, first.json()["id"])
+
+
+async def test_requests_without_a_key_are_never_deduplicated(
+    client: httpx.AsyncClient, container: Container
+) -> None:
+    list_id = await import_list(client, ["a@example.com"])
+    for _ in range(2):
+        resp = await client.post(f"{API}/campaigns", json={"list_id": list_id, "body": "x"})
+        assert resp.status_code == 202
+    assert await campaign_count(container) == 2
 
 
 async def test_same_list_can_be_used_by_several_campaigns(

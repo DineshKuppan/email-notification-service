@@ -43,22 +43,23 @@ async def import_csv(
     session: AsyncSession,
     settings: Settings,
     clock: Clock,
-    file: UploadFile,
+    data: bytes,
+    filename: str | None,
     name: str | None,
 ) -> tuple[RecipientList, ParseResult]:
-    """Read, parse and store an uploaded CSV. Raises ``CsvImportError`` / ``HTTPException``.
+    """Parse and store an uploaded CSV (read it with ``read_upload_limited`` first).
 
-    Adds the list and its recipients to ``session`` but does not commit.
+    Raises ``CsvImportError``. Adds the list and its recipients to ``session`` but does not
+    commit.
     """
-    data = await read_upload_limited(file, settings.max_csv_bytes)
     # Parsing/validating up to MAX_RECIPIENTS_PER_LIST rows is CPU-bound: keep it off the loop.
     parsed = await run_in_threadpool(
         parse_recipients_csv, data, max_recipients=settings.max_recipients_per_list
     )
     rlist = await repo.create_recipient_list(
         session,
-        name=(name or "").strip() or file.filename or "Untitled list",
-        source_filename=file.filename,
+        name=(name or "").strip() or filename or "Untitled list",
+        source_filename=filename,
         parsed=parsed,
         now=clock.now(),
     )

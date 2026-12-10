@@ -162,3 +162,9 @@ class DeliveryOut(BaseModel):
 class DeliveryPage(BaseModel):
     items: list[DeliveryOut]
     next_cursor: int | None
+
+
+class IdempotencyConflictOut(BaseModel):
+    detail: str
+    campaign_id: str
+    """The campaign the key already belongs to."""

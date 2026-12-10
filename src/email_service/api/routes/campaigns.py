@@ -18,7 +18,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
-from email_service.api.deps import ClockDep, NotifierDep, SessionDep, SettingsDep
+from email_service.api.deps import ClockDep, NotifierDep, SessionDep, SettingsDep, events_token
 from email_service.api.schemas import (
     CampaignContent,
     CampaignCreate,
@@ -29,6 +29,7 @@ from email_service.api.schemas import (
     ImportErrorOut,
 )
 from email_service.api.uploads import import_csv, import_error_response, read_upload_limited
+from email_service.clock import Clock
 from email_service.config import Settings
 from email_service.db import repositories as repo
 from email_service.db.models import CampaignStatus, DeliveryStatus
@@ -109,11 +110,21 @@ _CONFLICT_RESPONSE: dict[int | str, dict[str, Any]] = {
 }
 
 
+def _out(progress: svc.CampaignProgress, settings: Settings, clock: Clock) -> CampaignOut:
+    token = events_token(settings, clock, progress.campaign.id) if settings.auth_enabled else None
+    return CampaignOut.from_progress(progress, api_prefix=settings.api_prefix, events_token=token)
+
+
 async def _accepted(
-    session: SessionDep, settings: Settings, campaign_id: str, created: bool, response: Response
+    session: SessionDep,
+    settings: Settings,
+    clock: Clock,
+    campaign_id: str,
+    created: bool,
+    response: Response,
 ) -> CampaignOut:
     progress = await svc.get_progress(session, campaign_id)
-    out = CampaignOut.from_progress(progress, api_prefix=settings.api_prefix)
+    out = _out(progress, settings, clock)
     response.status_code = status.HTTP_202_ACCEPTED if created else status.HTTP_200_OK
     response.headers["Location"] = out.links["self"]
     return out
@@ -151,7 +162,7 @@ async def create_campaign(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Recipient list not found.") from exc
     except svc.IdempotencyKeyConflict as exc:
         return _conflict(exc)
-    return await _accepted(session, settings, campaign.id, created, response)
+    return await _accepted(session, settings, clock, campaign.id, created, response)
 
 
 @router.post(
@@ -196,7 +207,7 @@ async def import_and_send(
             # Check before importing, so a replay never creates an orphan list.
             existing = await svc.find_replay(session, idempotency_key, fingerprint=fingerprint)
             if existing is not None:
-                return await _accepted(session, settings, existing.id, False, response)
+                return await _accepted(session, settings, clock, existing.id, False, response)
         try:
             rlist, _ = await import_csv(
                 session=session,
@@ -216,17 +227,23 @@ async def import_and_send(
     except svc.IdempotencyKeyConflict as exc:
         await session.rollback()
         return _conflict(exc)
-    return await _accepted(session, settings, campaign.id, created, response)
+    return await _accepted(session, settings, clock, campaign.id, created, response)
 
 
 @router.get("/{campaign_id}", response_model=CampaignOut)
-async def get_campaign(campaign_id: str, session: SessionDep, settings: SettingsDep) -> CampaignOut:
-    """Progress of a campaign: status, per-status counts and percent complete."""
+async def get_campaign(
+    campaign_id: str, session: SessionDep, settings: SettingsDep, clock: ClockDep
+) -> CampaignOut:
+    """Progress of a campaign: status, per-status counts and percent complete.
+
+    With authentication on, ``links.events`` carries a fresh short-lived stream token, so a
+    browser can open the progress stream with ``new EventSource(links.events)``.
+    """
     try:
         progress = await svc.get_progress(session, campaign_id)
     except svc.CampaignNotFound as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Campaign not found.") from exc
-    return CampaignOut.from_progress(progress, api_prefix=settings.api_prefix)
+    return _out(progress, settings, clock)
 
 
 @router.get("/{campaign_id}/deliveries", response_model=DeliveryPage)
@@ -271,4 +288,4 @@ async def cancel_campaign(
         raise HTTPException(status.HTTP_409_CONFLICT, "Campaign has already finished.") from exc
     await notifier.schedule(campaign_id, CampaignStatus.CANCELLED)
     progress = await svc.get_progress(session, campaign_id)
-    return CampaignOut.from_progress(progress, api_prefix=settings.api_prefix)
+    return _out(progress, settings, clock)

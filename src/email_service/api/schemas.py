@@ -120,9 +120,13 @@ class CampaignOut(BaseModel):
     links: dict[str, str]
 
     @classmethod
-    def from_progress(cls, progress: CampaignProgress, *, api_prefix: str) -> CampaignOut:
+    def from_progress(
+        cls, progress: CampaignProgress, *, api_prefix: str, events_token: str | None = None
+    ) -> CampaignOut:
+        """``events_token`` (when auth is on) makes ``links.events`` usable by an EventSource."""
         c = progress.campaign
         base = f"{api_prefix}/campaigns/{c.id}"
+        events = f"{base}/events" + (f"?token={events_token}" if events_token else "")
         return cls(
             id=c.id,
             list_id=c.list_id,
@@ -139,7 +143,7 @@ class CampaignOut(BaseModel):
             completed_at=c.completed_at,
             links={
                 "self": base,
-                "events": f"{base}/events",
+                "events": events,
                 "deliveries": f"{base}/deliveries",
                 "list": f"{api_prefix}/lists/{c.list_id}",
             },

@@ -10,10 +10,12 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 import httpx
-from fastapi import FastAPI, Request, status
+from fastapi import Depends, FastAPI, Request, status
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import OperationalError
 
+from email_service.api.deps import require_api_key
 from email_service.api.routes import campaigns, events, health, lists
 from email_service.clock import Clock
 from email_service.config import Settings, get_settings
@@ -70,8 +72,22 @@ def create_app(
             headers={"Retry-After": "5"},
         )
 
-    app.include_router(health.router)
-    app.include_router(lists.router, prefix=settings.api_prefix)
-    app.include_router(campaigns.router, prefix=settings.api_prefix)
-    app.include_router(events.router, prefix=settings.api_prefix)
+    if settings.cors_allowed_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=settings.cors_allowed_origins,
+            allow_methods=["GET", "POST", "OPTIONS"],
+            allow_headers=["Authorization", "Content-Type", "Idempotency-Key"],
+            expose_headers=["Location"],
+            allow_credentials=False,  # API keys travel in a header, not in cookies
+            max_age=600,
+        )
+    if not settings.auth_enabled:
+        logger.warning("API_KEYS is empty: the API is open to anyone who can reach it")
+
+    protected = [Depends(require_api_key)]
+    app.include_router(health.router)  # public: liveness / readiness probes
+    app.include_router(lists.router, prefix=settings.api_prefix, dependencies=protected)
+    app.include_router(campaigns.router, prefix=settings.api_prefix, dependencies=protected)
+    app.include_router(events.router, prefix=settings.api_prefix)  # key or stream token
     return app

@@ -15,10 +15,10 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 
-from fastapi import APIRouter, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 
-from email_service.api.deps import ContainerDep
+from email_service.api.deps import ContainerDep, require_events_access
 from email_service.api.schemas import CampaignOut
 from email_service.container import Container
 from email_service.db.models import TERMINAL_CAMPAIGN_STATUSES
@@ -72,12 +72,17 @@ async def _stream(
 @router.get(
     "/{campaign_id}/events",
     response_class=StreamingResponse,
-    responses={200: {"content": {"text/event-stream": {}}}},
+    responses={200: {"content": {"text/event-stream": {}}}, 401: {"description": "Not allowed"}},
+    dependencies=[Depends(require_events_access)],
 )
 async def campaign_events(
     campaign_id: str, request: Request, container: ContainerDep
 ) -> StreamingResponse:
-    """Live progress (``progress`` events), then one ``completed`` event, then the stream closes."""
+    """Live progress (``progress`` events), then one ``completed`` event, then the stream closes.
+
+    Authenticate with the usual ``Authorization: Bearer`` header, or (for ``EventSource``,
+    which cannot send headers) with the ``token`` in the campaign's ``links.events``.
+    """
     try:
         first = await _snapshot(container, campaign_id)
     except svc.CampaignNotFound as exc:

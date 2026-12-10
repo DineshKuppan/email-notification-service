@@ -8,7 +8,7 @@ The requirements are in [`DRAFT-PLAN-SPEC.md`](DRAFT-PLAN-SPEC.md). The design a
 
 **Status:** Phases 0–5 are done: CSV import, sending, retries with backoff, suppression, progress tracking, the completion webhook and graceful degradation. Phase 6 (Postgres, migrations, Docker, a separate worker process) is next.
 
-**Contents:** [1. How it works](#1-how-it-works) · [2. Prerequisites](#2-prerequisites) · [3. Install](#3-install) · [4. Start the service](#4-start-the-service) · [5. Send a campaign (walkthrough)](#5-send-a-campaign-walkthrough) · [6. Configuration](#6-configuration) · [7. Operating notes](#7-operating-notes) · [8. API reference (prefix `/api/v1`)](#8-api-reference-prefix-apiv1) · [9. Development](#9-development)
+**Contents:** [1. How it works](#1-how-it-works) · [2. Prerequisites](#2-prerequisites) · [3. Install](#3-install) · [4. Start the service](#4-start-the-service) · [5. Send a campaign (walkthrough)](#5-send-a-campaign-walkthrough) · [6. Simulating delivery failures](#6-simulating-delivery-failures) · [7. Configuration](#7-configuration) · [8. Operating notes](#8-operating-notes) · [9. API reference (prefix `/api/v1`)](#9-api-reference-prefix-apiv1) · [10. Development](#10-development)
 
 ---
 
@@ -318,6 +318,7 @@ Notes:
 | **Console** (default) | `EMAIL_PROVIDER=console` | Nothing is sent. Each message is logged as `console email to=… subject=…`. Best for trying out the API |
 | **Local SMTP catcher** | `EMAIL_PROVIDER=smtp`, `SMTP_HOST=127.0.0.1`, `SMTP_PORT=1025` | Real SMTP, delivered to a local debug server that prints every message. Nothing leaves your machine |
 | **Real SMTP relay** | `EMAIL_PROVIDER=smtp` plus your provider's host, port and credentials | Real email. See below |
+| **Simulated failures** | `EMAIL_PROVIDER=simulated` | Nothing is sent. Each address's `+tag` picks an outcome (bounce, reject, flaky, down, crash, slow). See [Simulating delivery failures](#6-simulating-delivery-failures) |
 
 **Local SMTP catcher.** In one terminal, start a debug SMTP server that prints each message it receives:
 
@@ -438,14 +439,96 @@ Add `callback_url` when creating the campaign (a form field for `campaigns:send`
 - **Retries:** network errors, 5xx, 408 and 429 are retried with backoff. The result is shown as `webhook_status` (`SENT` / `FAILED`) on the campaign.
 - **Signing:** if `WEBHOOK_SECRET` is set, the body is signed. The receiver should check that `X-Signature-SHA256` equals `hex(HMAC_SHA256(secret, raw_body))`.
 
-## 6. Configuration
+## 6. Simulating delivery failures
+
+To see what the service does when delivery fails, run it with the **simulated provider**. Nothing is sent. Instead, a *scenario tag* in each recipient's address decides what happens, so every failure path can be triggered through the normal `POST /api/v1/campaigns` endpoint.
+
+```bash
+EMAIL_PROVIDER=simulated uv run uvicorn email_service.main:create_app --factory --reload
+```
+
+| Address | Simulated provider response | Result |
+|---|---|---|
+| `alice@example.com` | accepted | `DELIVERED` after 1 attempt |
+| `alice+slow@example.com` | accepted after `SIMULATED_SLOW_SECONDS` | `DELIVERED` |
+| `bob+bounce@example.com` | `550 5.1.1 mailbox does not exist` (permanent) | `FAILED` after 1 attempt. The address is added to the suppression list, so later campaigns skip it |
+| `carol+reject@example.com` | `554 5.7.1 message content rejected` (permanent) | `FAILED` after 1 attempt. Not suppressed, because the address itself is fine |
+| `dave+flaky2@example.com` | `451` twice, then accepted (`+flaky` = once, `+flakyN` = N times) | `RETRYING` with backoff, then `DELIVERED` on attempt 3 |
+| `erin+down@example.com` | `421 service not available` every time | Retried with backoff, then `FAILED` with "gave up after `RETRY_MAX_ATTEMPTS` attempts". Several in a row open the circuit breaker |
+| `frank+crash@example.com` | unexpected exception (a bug in the provider) | Treated as transient: retried, then `FAILED` with the error recorded |
+
+- **Tag rules:** a tag only counts as a plus-part of the local part. Tags are case-insensitive and can be combined with other plus-parts (`ada+news+bounce@…`).
+- **Restarts:** `+flaky` attempt counts are kept in memory, so a restart resets them.
+- **Production:** the simulated provider is refused when `APP_ENV=prod`.
+
+```mermaid
+flowchart TD
+    SEND["Worker sends to an address"] --> TAG{"Scenario tag<br/>in the address?"}
+    TAG -- "none or +slow" --> OK["DELIVERED"]
+    TAG -- "+bounce" --> BOUNCE["Permanent error 550<br/>suppress = true"] --> F1["FAILED<br/>address added to suppressions"]
+    TAG -- "+reject" --> REJECT["Permanent error 554"] --> F2["FAILED<br/>address not suppressed"]
+    TAG -- "+flakyN" --> FLAKY{"Attempt number ≤ N?"}
+    FLAKY -- "no" --> OK
+    FLAKY -- "yes" --> LEFT
+    TAG -- "+down or +crash" --> LEFT{"Attempts left?<br/>(RETRY_MAX_ATTEMPTS)"}
+    LEFT -- "yes" --> RETRY["RETRYING<br/>next_attempt_at = now + backoff"] --> SEND
+    LEFT -- "no" --> F3["FAILED<br/>gave up after N attempts"]
+```
+
+### Run the whole failure flow (Postman CLI)
+
+[`postman/failure-flows.postman_collection.json`](postman/failure-flows.postman_collection.json) drives the flow against a live server, using [`samples/failure-scenarios.csv`](samples/failure-scenarios.csv): one address per scenario, plus an invalid row and a duplicate. [`scripts/run_failure_flow.sh`](scripts/run_failure_flow.sh) starts the service with a fresh database and fast retries, runs the collection with the [Postman CLI](https://learning.postman.com/docs/postman-cli/postman-cli-overview/), stops the service, and exits non-zero if any assertion fails:
+
+```bash
+scripts/run_failure_flow.sh                       # server on port 8099
+PORT=9000 POSTMAN=/path/to/postman scripts/run_failure_flow.sh
+```
+
+The collection checks the following, in about 7 seconds:
+
+1. **Import:** 7 valid rows, 1 invalid (line 9, `not-an-email`), 1 duplicate.
+2. **`POST /api/v1/campaigns`:** returns `202`, `QUEUED`, 7 recipients and a `Location` header. Replaying it with the same `Idempotency-Key` returns `200` and the same campaign.
+3. **Polling:** the collection polls until the campaign finishes, which ends `COMPLETED_WITH_FAILURES` with 3 delivered and 4 failed.
+4. **Failure reasons:** `?status=FAILED` gives the reason and attempt count for each failure: bounce `550` ×1, reject `554` ×1, down ×5 ("gave up"), crash ×5 (`SimulatedCrash`). `?status=DELIVERED` shows flaky2 needed 3 attempts.
+5. **Event stream:** the progress stream ends with `completed`. Cancelling the finished campaign returns `409`.
+6. **Second campaign to the same list:** 4 suppressed (the bounced address via the suppression list, the 3 delivered ones via the suppression window) and 3 failed again.
+7. **Bad requests to `POST /api/v1/campaigns`:**
+   - an unknown list returns `404`;
+   - a blank body, a missing `list_id`, a CR/LF header injection in `subject`, an `ftp://` `callback_url`, or malformed JSON each return `422`.
+
+To run it by hand, import the collection into the Postman app. Start the server with the settings at the top of `scripts/run_failure_flow.sh`, set `baseUrl`, and start from an empty database, because suppression state carries over between runs.
+
+### Try a failure by hand (curl)
+
+```bash
+cat > /tmp/fail.csv <<'EOF'
+email
+ok@example.com
+someone+bounce@example.com
+someone+flaky2@example.com
+EOF
+CID=$(curl -s -X POST localhost:8000/api/v1/campaigns:send -F "file=@/tmp/fail.csv;type=text/csv" \
+  --form-string "body=Testing failures" | python3 -c "import json,sys; print(json.load(sys.stdin)['id'])")
+curl -N localhost:8000/api/v1/campaigns/$CID/events                          # watch it retry and finish
+curl -s "localhost:8000/api/v1/campaigns/$CID/deliveries?status=FAILED"     # why it failed
+```
+
+### Automated tests for these flows
+
+| Test file | Covers |
+|---|---|
+| `tests/integration/test_campaign_failure_flows.py` | Every scenario in one campaign: exact status and attempt count for each address, error text, suppression entries, the attempt audit trail and the webhook payload. Also: exact backoff spacing (2, 4, 8, 16 s), an all-bounce list followed by a fully suppressed second campaign, reject not suppressing, a retry budget of 1, flaky recovering on the last allowed attempt, an outage opening the circuit while the API still accepts campaigns, crash, slow, cancelling during retries, and an idempotent replay after failures |
+| `tests/integration/test_campaigns_api.py` | Request edge cases for `POST /api/v1/campaigns`: missing, null or wrongly typed fields, malformed JSON, form-encoded bodies, bad `callback_url` schemes, CR/LF in `subject`, an over-long `Idempotency-Key`, exact length limits for body and subject, Unicode content, unknown fields being ignored, an idempotency key reused with a different payload, and one list used by several campaigns |
+| `tests/unit/test_simulated_provider.py` | Tag parsing (including look-alikes that must *not* match) and each scenario's error type |
+
+## 7. Configuration
 
 All settings are environment variables (or `.env`) loaded by `src/email_service/config.py`. [`.env.example`](.env.example) lists every variable with its default. Invalid values stop the service at startup with a clear error. These are the settings you're most likely to change:
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `DATABASE_URL` | `sqlite+aiosqlite:///./data/email_service.db` | Database location |
-| `EMAIL_PROVIDER` | `console` | `console` or `smtp` |
+| `EMAIL_PROVIDER` | `console` | `console`, `smtp`, or `simulated` (failure scenarios; refused when `APP_ENV=prod`) |
 | `SEND_RATE_PER_SECOND` | `20` | Maximum messages handed to the provider per second |
 | `RETRY_MAX_ATTEMPTS` | `5` | Attempts before a delivery is marked `FAILED` |
 | `RETRY_BASE_DELAY_SECONDS` / `RETRY_MAX_DELAY_SECONDS` | `2` / `300` | Exponential backoff: `min(base·2^(n-1), max)` ± `RETRY_JITTER_RATIO` |
@@ -454,7 +537,7 @@ All settings are environment variables (or `.env`) loaded by `src/email_service/
 | `WORKER_ENABLED` | `true` | Set to `false` to run the API only: campaigns are queued but nothing is sent |
 | `MAX_CSV_BYTES` / `MAX_RECIPIENTS_PER_LIST` | 5 MiB / 50 000 | Upload limits |
 
-## 7. Operating notes
+## 8. Operating notes
 
 - **Reset all data:** stop the service and delete the database, `rm data/email_service.db*`. It's recreated on the next start.
 - **Delivery statuses:**
@@ -483,7 +566,7 @@ All settings are environment variables (or `.env`) loaded by `src/email_service/
 | `422` on upload | No email column, no valid address, or a file that isn't UTF-8. The response lists rejected rows with reasons |
 | `413` on upload | The file is larger than `MAX_CSV_BYTES`, or has more than `MAX_RECIPIENTS_PER_LIST` valid addresses |
 
-## 8. API reference (prefix `/api/v1`)
+## 9. API reference (prefix `/api/v1`)
 
 The full schema is in the Swagger UI at `/docs`.
 
@@ -503,7 +586,7 @@ The full schema is in the Swagger UI at `/docs`.
 - Sending is at-least-once. If the process dies after the provider accepted a message but before the result was saved, that message is retried, so the recipient can get it twice.
 - `callback_url` can point anywhere. In production, restrict webhook destinations to prevent server-side request forgery (SSRF).
 
-## 9. Development
+## 10. Development
 
 ```bash
 uv run pytest                                   # all tests (~5s); never sends real email
@@ -512,4 +595,5 @@ uv run pytest -k suppression                    # by keyword
 uv run pytest tests/integration/test_degradation.py::test_failed_probe_reopens_circuit
 uv run ruff check . && uv run ruff format --check .
 uv run mypy                                     # strict type check
+scripts/run_failure_flow.sh                     # live server + Postman CLI failure flow (~7s)
 ```

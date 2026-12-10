@@ -20,6 +20,7 @@ uv run pytest tests/integration/test_degradation.py::test_failed_probe_reopens_c
 uv run pytest -k suppression                                     # by keyword
 uv run ruff check . && uv run ruff format .                      # lint / format
 uv run mypy                                                      # strict; targets src/email_service
+scripts/run_failure_flow.sh   # live server (EMAIL_PROVIDER=simulated, fresh DB) + Postman CLI collection
 ```
 
 There is no module-level `app`. Always start the server with `create_app --factory`, so that importing the package has no side effects.
@@ -49,6 +50,12 @@ There is no module-level `app`. Always start the server with `create_app --facto
   - The webhook retries on network errors, 5xx, 408 and 429, and is HMAC-signed when `WEBHOOK_SECRET` is set.
 - **Postgres portability:** all SQL lives in `db/repositories.py`. The only dialect-specific code is `SKIP LOCKED` in the claim query and `ON CONFLICT DO NOTHING` in `add_suppression`. `UTCDateTime` stores naive UTC and returns aware UTC datetimes; always pass aware datetimes, and naive ones raise.
 - **Config:** every setting comes from env vars or `.env` through `config.py` (pydantic-settings). `.env.example` lists them all. Blank values for optional secrets count as unset. Cross-field rules are checked at startup (for example, the lease must be longer than the provider timeout). Do not read `os.environ` anywhere else.
+
+## Failure simulation
+
+- **`EMAIL_PROVIDER=simulated`** (`providers/simulated.py`): a plus-tag in the recipient address picks the outcome: `+bounce`, `+reject`, `+flaky[N]`, `+down`, `+crash` or `+slow`. Config validation refuses it when `APP_ENV=prod`. If you add a scenario, update the tag regex, `tests/unit/test_simulated_provider.py`, `samples/failure-scenarios.csv`, the Postman collection's expected counts, and the README table.
+- **`postman/failure-flows.postman_collection.json`** asserts exact counts against `samples/failure-scenarios.csv`, so the CSV and the collection must change together. It needs an empty database and fast retries (both set up by `scripts/run_failure_flow.sh`). Its circuit-breaker threshold is raised on purpose, because the breaker is covered by `tests/integration/test_degradation.py`.
+- **`tests/integration/test_campaign_failure_flows.py`** overrides the `sender` fixture with a `SimulatedSender` and uses `settle()` to let every backoff play out.
 
 ## Testing conventions
 

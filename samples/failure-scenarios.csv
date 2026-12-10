@@ -1,0 +1,10 @@
+email,name,scenario
+alice@example.com,Alice,delivered
+alice+slow@example.com,Alice (slow),delivered after a delay
+bob+bounce@example.com,Bob,550 mailbox unknown: FAILED and suppressed
+carol+reject@example.com,Carol,554 content rejected: FAILED and not suppressed
+dave+flaky2@example.com,Dave,fails twice then DELIVERED on attempt 3
+erin+down@example.com,Erin,always 421: FAILED after RETRY_MAX_ATTEMPTS
+frank+crash@example.com,Frank,unexpected exception: retried then FAILED
+not-an-email,Invalid,rejected at import
+ALICE@example.com,Alice again,duplicate of alice: dropped at import

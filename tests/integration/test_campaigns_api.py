@@ -245,3 +245,123 @@ async def test_background_worker_completes_campaign(settings: Settings, clock: F
     assert not app.state.container.worker.running
     assert sender.closed
     assert sorted(sender.sent_to) == EMAILS
+
+
+# --- Request edge cases for POST /api/v1/campaigns ---------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("payload", "why"),
+    [
+        ({}, "empty object"),
+        ({"body": "x"}, "missing list_id"),
+        ({"list_id": "__LIST__"}, "missing body"),
+        ({"list_id": 123, "body": "x"}, "list_id must be a string"),
+        ({"list_id": "__LIST__", "body": None}, "null body"),
+        ({"list_id": "__LIST__", "body": "x", "callback_url": "ftp://h.example.com/x"}, "scheme"),
+        ({"list_id": "__LIST__", "body": "x", "callback_url": "/relative/hook"}, "relative url"),
+        ({"list_id": "__LIST__", "body": "x", "subject": "a\nb"}, "newline in subject"),
+        ({"list_id": "__LIST__", "body": "x", "subject": "a\rb"}, "carriage return"),
+    ],
+)
+async def test_create_rejects_invalid_requests(
+    client: httpx.AsyncClient, payload: dict[str, object], why: str
+) -> None:
+    list_id = await import_list(client, EMAILS)
+    body = {k: (list_id if v == "__LIST__" else v) for k, v in payload.items()}
+    resp = await client.post(f"{API}/campaigns", json=body)
+    assert resp.status_code == 422, why
+
+
+async def test_create_rejects_malformed_json(client: httpx.AsyncClient) -> None:
+    resp = await client.post(
+        f"{API}/campaigns", content=b'{"list_id": ', headers={"Content-Type": "application/json"}
+    )
+    assert resp.status_code == 422
+
+
+async def test_create_rejects_form_encoded_body(client: httpx.AsyncClient) -> None:
+    list_id = await import_list(client, EMAILS)
+    resp = await client.post(f"{API}/campaigns", data={"list_id": list_id, "body": "x"})
+    assert resp.status_code == 422
+
+
+async def test_create_rejects_overlong_idempotency_key(client: httpx.AsyncClient) -> None:
+    list_id = await import_list(client, EMAILS)
+    resp = await client.post(
+        f"{API}/campaigns",
+        json={"list_id": list_id, "body": "x"},
+        headers={"Idempotency-Key": "k" * 256},
+    )
+    assert resp.status_code == 422
+
+
+async def test_body_and_subject_length_boundaries(
+    client: httpx.AsyncClient, container: Container
+) -> None:
+    container.settings.max_body_chars = 20
+    list_id = await import_list(client, EMAILS)
+
+    async def post(**fields: str) -> int:
+        resp = await client.post(f"{API}/campaigns", json={"list_id": list_id, **fields})
+        return resp.status_code
+
+    assert await post(body="x" * 20) == 202
+    assert await post(body="x" * 21) == 422
+    assert await post(body="x", subject="s" * 255) == 202
+    assert await post(body="x", subject="s" * 256) == 422
+
+
+async def test_unicode_content_is_delivered_intact(
+    client: httpx.AsyncClient, container: Container, sender: MockSender
+) -> None:
+    body = "Hello 👋\nこんにちは — ¡Hola! Ünïcødé\n\nLine 4"
+    subject = "Grüße 🎉 お知らせ"
+    await create_campaign(
+        client, await import_list(client, ["a@example.com"]), body=body, subject=subject
+    )
+    await drain(container)
+    assert (sender.sent[0].subject, sender.sent[0].body) == (subject, body)
+
+
+async def test_subject_is_trimmed(
+    client: httpx.AsyncClient, container: Container, sender: MockSender
+) -> None:
+    created = await create_campaign(
+        client, await import_list(client, ["a@example.com"]), subject="  Weekly news  "
+    )
+    assert created["subject"] == "Weekly news"
+
+
+async def test_unknown_fields_are_ignored(client: httpx.AsyncClient) -> None:
+    list_id = await import_list(client, EMAILS)
+    resp = await client.post(
+        f"{API}/campaigns", json={"list_id": list_id, "body": "x", "priority": "high"}
+    )
+    assert resp.status_code == 202
+
+
+async def test_idempotency_key_is_bound_to_the_first_request(
+    client: httpx.AsyncClient, container: Container, sender: MockSender
+) -> None:
+    """Reusing a key with a different payload returns the original campaign unchanged."""
+    first_list = await import_list(client, ["a@example.com"])
+    other_list = await import_list(client, ["b@example.com", "c@example.com"])
+    headers = {"Idempotency-Key": "same-key"}
+    first = await create_campaign(client, first_list, body="one", headers=headers)
+    second = await create_campaign(client, other_list, body="two", headers=headers)
+    assert second["id"] == first["id"]
+    assert (second["list_id"], second["total"]) == (first_list, 1)
+    await drain(container)
+    assert [(e.to, e.body) for e in sender.sent] == [("a@example.com", "one")]
+
+
+async def test_same_list_can_be_used_by_several_campaigns(
+    client: httpx.AsyncClient, container: Container, sender: MockSender
+) -> None:
+    container.settings.suppression_window_seconds = 0
+    list_id = await import_list(client, ["a@example.com"])
+    ids = {(await create_campaign(client, list_id, body=f"msg {i}"))["id"] for i in range(3)}
+    assert len(ids) == 3
+    await drain(container)
+    assert sorted(e.body for e in sender.sent) == ["msg 0", "msg 1", "msg 2"]

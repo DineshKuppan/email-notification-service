@@ -6,36 +6,61 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 This is a bulk-email backend: it takes a CSV of addresses and a plain-text message, sends the message to every address, and reports progress and completion to a browser client. The requirements are in `DRAFT-PLAN-SPEC.md`. The design and the phased roadmap are in `PLAN.md`.
 
-**Phase 0 (scaffolding) is done.** The `src/email_service` package has `config.py`, the app factory in `main.py`, and `GET /health`. Everything else under "Architecture" below is still the target design. Work goes phase by phase, following `PLAN.md` §7. Do not start a phase until the previous one is reviewed. When a phase lands, update this file, the Status line at the top of PLAN.md, and add ✅ to that phase's heading in §7.
+**Phases 0–5 are done. Phase 6 is next:** Alembic migrations, a Postgres run, a separate worker process, Docker, and structured logs. Work goes phase by phase, following `PLAN.md` §7, with one commit per phase. When a phase lands, update this file, the Status line at the top of PLAN.md, and add ✅ to that phase's heading in §7.
 
 ## Commands
 
 Tooling is `uv` with Python 3.13 (`.python-version`). The package uses the src layout and is built with hatchling, so `uv sync` installs `email_service` in editable mode.
 
 ```bash
-uv sync                                                    # install deps (incl. dev group)
-uv run uvicorn email_service.main:create_app --factory --reload             # run API (+ in-process worker)
-uv run pytest                                              # all tests
-uv run pytest tests/unit/test_config.py::test_get_settings_is_cached   # single test
-uv run pytest -k config                                    # by keyword
-uv run ruff check . && uv run ruff format .                # lint / format
-uv run mypy                                                 # strict; targets src/email_service
+uv sync                                                          # install deps (incl. dev group)
+uv run uvicorn email_service.main:create_app --factory --reload  # API + in-process worker
+uv run pytest                                                    # all tests (~5s)
+uv run pytest tests/integration/test_degradation.py::test_failed_probe_reopens_circuit  # one test
+uv run pytest -k suppression                                     # by keyword
+uv run ruff check . && uv run ruff format .                      # lint / format
+uv run mypy                                                      # strict; targets src/email_service
 ```
 
-## Architecture (target; see PLAN.md for detail)
+There is no module-level `app`. Always start the server with `create_app --factory`, so that importing the package has no side effects.
 
-- **The DB is the queue.** Creating a campaign writes one `deliveries` row for each recipient. An async worker (`worker/dispatcher.py`, started from the FastAPI lifespan hook when `WORKER_ENABLED=true`) claims batches with an atomic `UPDATE … RETURNING` and a lease (`lease_expires_at`). A reaper returns expired leases. Do not add in-memory queues that hold work the DB doesn't know about.
-- **Delivery states:** `PENDING → SENDING → DELIVERED | RETRYING | FAILED | SUPPRESSED`. A campaign finishes (`COMPLETED` / `COMPLETED_WITH_FAILURES`) once no delivery is left in `PENDING`/`SENDING`/`RETRYING`. "Delivered" means the provider accepted the message.
-- **Retries:** providers raise `TransientError` (retried with exponential backoff and jitter, see `worker/backoff.py`) or `PermanentError` (fails at once and adds the address to `suppressions`). Every attempt is written to `delivery_attempts`.
-- **Suppression:** an address is skipped if it is on the suppression list, or if it received a message within `SUPPRESSION_WINDOW_SECONDS` (from any campaign). The check runs at claim time, not at fan-out.
-- **Degradation:** a circuit breaker around the sender stops claiming while the provider is down, so rows wait and do not use up their attempts. A token bucket limits the send rate. Shutdown stops claiming and releases leases. The API (import and campaign creation) never depends on the provider being up.
-- **Progress and completion:** `GET /api/v1/campaigns/{id}` and an SSE stream (`/events`) read their counts from the DB, so they work with several processes. Completion sends a final SSE `completed` event, plus an optional `callback_url` webhook sent once (guarded by `completion_notified_at`).
-- **Portability to Postgres:** all SQL lives in `db/repositories.py`. The claim query is the only dialect-specific code (`SKIP LOCKED` on Postgres). Switching databases should only need `DATABASE_URL` and migrations.
-- **Config:** every tunable comes from env vars or `.env` through `config.py` (pydantic-settings, cached `get_settings()`). `.env.example` lists them all. `create_app(settings)` stores the settings in `app.state.settings` and overrides the `get_settings` dependency, so routes should take `Settings = Depends(get_settings)`. Do not read `os.environ` anywhere else.
+## Architecture
+
+- **Wiring:** `container.py` builds the long-lived objects (`Database`, `EmailSender`, `CompletionNotifier`, `Dispatcher`, `DeliveryWorker`) and stores them on `app.state.container`. Routes get them through `api/deps.py` (`SessionDep`, `SettingsDep`, `ClockDep`, `NotifierDep`). `create_app(settings, clock=, sender=, webhook_transport=)` is how tests inject fakes. The lifespan hook runs `create_all`, starts the worker, and on shutdown stops the worker, then the notifier, then the sender, then the DB.
+- **The DB is the queue.** Creating a campaign fans out one `deliveries` row per recipient with a single `INSERT … SELECT`. `Dispatcher.run_once()` runs these steps:
+  1. Reap expired leases.
+  2. Claim a batch with an atomic `UPDATE … WHERE id IN (SELECT … LIMIT n) RETURNING`, setting a lease (`lease_expires_at`, `locked_by`).
+  3. Screen for suppression.
+  4. Send under a semaphore, the rate limiter and the circuit breaker.
+  5. Record each attempt and finalize the campaigns touched.
+
+  Do not add in-memory queues that hold work the DB doesn't know about.
+- **Every write to a claimed row is guarded on `status == SENDING AND locked_by == worker_id`** (`record_attempt`, `mark_suppressed`, `release_deliveries`). This keeps a worker whose lease was reaped from overwriting the row. Keep that guard on any new write.
+- **Delivery states:** `PENDING → SENDING → DELIVERED | RETRYING | FAILED | SUPPRESSED | CANCELLED`. A campaign moves `QUEUED → PROCESSING → COMPLETED | COMPLETED_WITH_FAILURES | CANCELLED`. `finalize_campaign_if_done` uses a conditional UPDATE, so exactly one caller wins the transition and fires the completion hook. Counts are always computed with `GROUP BY` over `deliveries` and are never stored.
+- **Error semantics:**
+  - Providers raise `TransientProviderError` (retried with `worker/backoff.py`, `FAILED` after `RETRY_MAX_ATTEMPTS`) or `PermanentProviderError` (`FAILED` at once; `suppress=True` also adds the address to `suppressions`).
+  - Unknown exceptions are treated as transient.
+  - SMTP auth failures and sender-refused errors count as *transient*: they're provider-wide, and the circuit breaker should handle them, not every recipient's status.
+- **Releasing vs failing:** `release_deliveries` returns a claimed row to the queue *without* using up an attempt. It is used for in-batch duplicate addresses, an open circuit, and shutdown. The lease reaper *does* count the lost attempt, so a message that crashes the worker eventually fails instead of looping forever.
+- **Suppression runs at claim time, not at fan-out.** An address is suppressed if it's on the suppression list, or if it was `DELIVERED` within `SUPPRESSION_WINDOW_SECONDS` in any campaign. If the same address appears twice in one batch, the later row is deferred and checked again once the first send has a result.
+- **Progress and notification:**
+  - The SSE stream (`api/routes/events.py`) polls the DB each tick, so it works no matter which process runs the worker.
+  - The completion webhook (`notifications/webhook.py`) runs in background tasks and is sent at most once, guarded by an atomic set of `completion_notified_at`.
+  - The webhook retries on network errors, 5xx, 408 and 429, and is HMAC-signed when `WEBHOOK_SECRET` is set.
+- **Postgres portability:** all SQL lives in `db/repositories.py`. The only dialect-specific code is `SKIP LOCKED` in the claim query and `ON CONFLICT DO NOTHING` in `add_suppression`. `UTCDateTime` stores naive UTC and returns aware UTC datetimes; always pass aware datetimes, and naive ones raise.
+- **Config:** every setting comes from env vars or `.env` through `config.py` (pydantic-settings). `.env.example` lists them all. Blank values for optional secrets count as unset. Cross-field rules are checked at startup (for example, the lease must be longer than the provider timeout). Do not read `os.environ` anywhere else.
 
 ## Testing conventions
 
-- Tests never send real email or make real HTTP calls. Use the `MockSender` fixture and an `httpx.MockTransport` for webhooks.
-- Time goes through an injectable `Clock`. Tests of backoff, suppression, leases and the circuit breaker advance a fake clock and never call `sleep`.
-- `tests/conftest.py` provides `settings` (temp SQLite DB, `worker_enabled=False`, `.env` ignored), `app`, and `client` (an `httpx.AsyncClient` over ASGI with the lifespan running). Build settings in tests with `Settings(_env_file=None, ...)`. `asyncio_mode=auto`, so async tests need no marker.
-- Integration tests use a temporary SQLite file per test and an `httpx.AsyncClient` against the app. The worker is driven step by step (`dispatcher.run_once()`) rather than left running in the background.
+- Fixtures in `tests/conftest.py`:
+  - `settings`: a temporary SQLite file, `worker_enabled=False`, an effectively unlimited send rate, and `.env` ignored.
+  - `clock`: a `FakeClock`.
+  - `sender`: a `MockSender` (scripted per-address outcomes, or `fail_all` to simulate an outage).
+  - `webhook`: a `FakeWebhook` (an `httpx.MockTransport`).
+  - `app`, `container`, and `client`: an ASGI `httpx.AsyncClient` with the lifespan running.
+- Shared helpers are in `tests/helpers.py`:
+  - `import_list`, `create_campaign` and `get_campaign`.
+  - `drain(container)`, which runs `dispatcher.run_once()` until nothing is due.
+- Drive the worker deterministically with `run_once()` and `clock.advance(seconds)`. `FakeClock.sleep` advances time instead of waiting, and it never yields. Any loop that waits on the clock must make progress on every iteration (see the minimum sleep in `rate_limiter.py`).
+- Settings are mutable in tests (`container.settings.x = …`). Objects built from settings at construction time are not rebuilt (the breaker, the rate limiter and the dispatcher's semaphore), so replace them directly when a test needs different values.
+- To run the suite with a hard time limit, use `subprocess.run(..., timeout=)` from Python. `perl alarm`/`timeout` on `uv run` leaves the pytest child process running.

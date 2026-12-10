@@ -281,9 +281,13 @@ async def claim_due_deliveries(
     )
     if _dialect(session) == "postgresql":
         due = due.with_for_update(skip_locked=True)
+    claimable = [DeliveryStatus.PENDING, DeliveryStatus.RETRYING]
     stmt = (
         update(Delivery)
-        .where(Delivery.id.in_(due.scalar_subquery()))
+        # The status is checked again on the outer UPDATE on purpose. If a concurrent claimer
+        # got to a row first, Postgres re-evaluates this WHERE on the row's latest version
+        # and skips it, so even without SKIP LOCKED a row can never be claimed twice.
+        .where(Delivery.id.in_(due.scalar_subquery()), Delivery.status.in_(claimable))
         .values(
             status=DeliveryStatus.SENDING,
             lease_expires_at=lease_until,

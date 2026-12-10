@@ -7,6 +7,8 @@ requires-python = ">=3.13"
 dependencies = [
     "aiosmtplib>=5.1.3",
     "aiosqlite>=0.22.1",
+    "alembic>=1.20.1",
+    "asyncpg>=0.32.0",
     "email-validator>=2.4.0",
     "fastapi>=0.166.0",
     "httpx>=0.29.0",
@@ -46,9 +48,26 @@ src = ["src", "tests"]
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "ASYNC", "SIM", "RUF"]
 
+[tool.ruff.lint.per-file-ignores]
+# Alembic autogenerate output: long Column(...) lines are expected.
+"src/email_service/migrations/versions/*.py" = ["E501"]
+
 [tool.mypy]
 python_version = "3.13"
 strict = true
 plugins = ["pydantic.mypy"]
 mypy_path = "src"
 packages = ["email_service"]
+
+[tool.coverage.run]
+source = ["email_service"]
+branch = true
+# SQLAlchemy's asyncio layer runs code inside greenlets; without this, lines after DB awaits
+# are reported as missed. "subprocess" also measures `python -m email_service.worker` in tests.
+concurrency = ["greenlet", "thread"]
+patch = ["subprocess"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+fail_under = 85

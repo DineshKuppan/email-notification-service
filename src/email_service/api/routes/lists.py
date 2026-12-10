@@ -14,7 +14,7 @@ from email_service.api.schemas import (
     RecipientPage,
     RejectedRowOut,
 )
-from email_service.api.uploads import import_csv, import_error_response
+from email_service.api.uploads import import_csv, import_error_response, read_upload_limited
 from email_service.db import repositories as repo
 from email_service.services.csv_importer import CsvImportError
 
@@ -35,9 +35,15 @@ async def import_recipient_list(
     name: Annotated[str | None, Form(max_length=255)] = None,
 ) -> RecipientListImportOut | JSONResponse:
     """Import a CSV of recipients. Invalid rows are reported but do not fail the import."""
+    data = await read_upload_limited(file, settings.max_csv_bytes)
     try:
         rlist, parsed = await import_csv(
-            session=session, settings=settings, clock=clock, file=file, name=name
+            session=session,
+            settings=settings,
+            clock=clock,
+            data=data,
+            filename=file.filename,
+            name=name,
         )
     except CsvImportError as exc:
         return import_error_response(exc)

@@ -1,0 +1,633 @@
+{
+  "info": {
+    "name": "Email Notification Service - delivery failure flows",
+    "description": "Drives POST /api/v1/campaigns through every delivery-failure path using EMAIL_PROVIDER=simulated and samples/failure-scenarios.csv.\n\nRun it with scripts/run_failure_flow.sh, which starts a server with a fresh database and fast retry settings. Run by hand against a server started with:\n\nEMAIL_PROVIDER=simulated RETRY_BASE_DELAY_SECONDS=0.2 RETRY_MAX_DELAY_SECONDS=1 RETRY_JITTER_RATIO=0 CIRCUIT_BREAKER_FAILURE_THRESHOLD=100 WORKER_POLL_INTERVAL_SECONDS=0.1 SIMULATED_SLOW_SECONDS=0.5\n\nThe database must be empty: suppression state carries over between runs.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {
+      "key": "baseUrl",
+      "value": "http://127.0.0.1:8000"
+    },
+    {
+      "key": "pollIntervalMs",
+      "value": "300"
+    },
+    {
+      "key": "maxPolls",
+      "value": "100"
+    }
+  ],
+  "event": [
+    {
+      "listen": "prerequest",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "if (!pm.collectionVariables.get('runId')) {",
+          "    pm.collectionVariables.set('runId', 'failure-flow-' + Date.now());",
+          "}"
+        ]
+      }
+    }
+  ],
+  "item": [
+    {
+      "name": "0. Preconditions",
+      "item": [
+        {
+          "name": "Service is ready and the worker is running",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/ready"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 OK', () => pm.response.to.have.status(200));",
+                  "const ready = pm.response.json();",
+                  "pm.test('database ok', () => pm.expect(ready.checks.database).to.eql('ok'));",
+                  "pm.test('worker running', () => pm.expect(ready.checks.worker).to.eql('running'));",
+                  "pm.test('provider circuit closed', () => pm.expect(ready.checks.email_provider).to.eql('closed'));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "1. Campaign with every failure mode",
+      "item": [
+        {
+          "name": "Import the failure-scenarios list",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/v1/lists",
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "file",
+                  "type": "file",
+                  "src": "samples/failure-scenarios.csv"
+                },
+                {
+                  "key": "name",
+                  "type": "text",
+                  "value": "Failure scenarios"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('201 Created', () => pm.response.to.have.status(201));",
+                  "const list = pm.response.json();",
+                  "pm.test('7 valid, 1 invalid, 1 duplicate', () => {",
+                  "    pm.expect([list.valid_count, list.invalid_count, list.duplicate_count]).to.eql([7, 1, 1]);",
+                  "});",
+                  "pm.test('invalid row is reported with its line number', () => {",
+                  "    pm.expect(list.rejected_rows[0]).to.include({ row: 9, value: 'not-an-email' });",
+                  "});",
+                  "pm.collectionVariables.set('listId', list.id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Create the campaign (POST /api/v1/campaigns)",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/v1/campaigns",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{runId}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"list_id\": \"{{listId}}\",\n  \"subject\": \"Failure flow\",\n  \"body\": \"This campaign exercises every delivery-failure path.\"\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('202 Accepted', () => pm.response.to.have.status(202));",
+                  "const c = pm.response.json();",
+                  "pm.test('queued for 7 recipients', () => {",
+                  "    pm.expect(c.status).to.eql('QUEUED');",
+                  "    pm.expect(c.total).to.eql(7);",
+                  "});",
+                  "pm.test('Location header points at the campaign', () => {",
+                  "    pm.expect(pm.response.headers.get('Location')).to.eql(c.links.self);",
+                  "});",
+                  "pm.collectionVariables.set('campaignId', c.id);",
+                  "pm.collectionVariables.set('polls', 0);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Replay with the same Idempotency-Key",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/v1/campaigns",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{runId}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"list_id\": \"{{listId}}\",\n  \"subject\": \"Failure flow\",\n  \"body\": \"This campaign exercises every delivery-failure path.\"\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 OK, not a new campaign', () => pm.response.to.have.status(200));",
+                  "pm.test('same campaign id', () => pm.expect(pm.response.json().id).to.eql(pm.collectionVariables.get('campaignId')));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Reuse the Idempotency-Key with a different body -> 409",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/v1/campaigns",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{runId}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"list_id\": \"{{listId}}\",\n  \"subject\": \"Failure flow\",\n  \"body\": \"A different message under the same key.\"\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('409 Conflict', () => pm.response.to.have.status(409));",
+                  "const r = pm.response.json();",
+                  "pm.test('points at the campaign that owns the key', () => pm.expect(r.campaign_id).to.eql(pm.collectionVariables.get('campaignId')));",
+                  "pm.test('explains the conflict', () => pm.expect(r.detail).to.include('different request'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Poll until the campaign finishes",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/v1/campaigns/{{campaignId}}"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const c = pm.response.json();",
+                  "const terminal = ['COMPLETED', 'COMPLETED_WITH_FAILURES', 'CANCELLED'];",
+                  "const polls = Number(pm.collectionVariables.get('polls') || 0) + 1;",
+                  "pm.collectionVariables.set('polls', polls);",
+                  "if (!terminal.includes(c.status) && polls < Number(pm.collectionVariables.get('maxPolls'))) {",
+                  "    console.log(`poll ${polls}: ${c.status} ${c.percent_complete}% ` + JSON.stringify(c.counts));",
+                  "    pm.execution.setNextRequest(pm.info.requestName);",
+                  "    setTimeout(() => {}, Number(pm.collectionVariables.get('pollIntervalMs')));",
+                  "    return;",
+                  "}",
+                  "pm.test('finished as COMPLETED_WITH_FAILURES', () => pm.expect(c.status).to.eql('COMPLETED_WITH_FAILURES'));",
+                  "pm.test('3 delivered (plain, slow, flaky2), 4 failed (bounce, reject, down, crash)', () => {",
+                  "    pm.expect(c.counts).to.include({ delivered: 3, failed: 4, pending: 0, sending: 0, retrying: 0 });",
+                  "});",
+                  "pm.test('100% processed', () => pm.expect(c.percent_complete).to.eql(100));",
+                  "pm.collectionVariables.set('polls', 0);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Failed deliveries explain why",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/v1/campaigns/{{campaignId}}/deliveries?status=FAILED"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const byEmail = Object.fromEntries(pm.response.json().items.map(d => [d.email, d]));",
+                  "pm.test('four failed deliveries', () => pm.expect(Object.keys(byEmail)).to.have.members([",
+                  "    'bob+bounce@example.com', 'carol+reject@example.com', 'erin+down@example.com', 'frank+crash@example.com']));",
+                  "pm.test('bounce: permanent 550, one attempt', () => {",
+                  "    pm.expect(byEmail['bob+bounce@example.com'].attempts).to.eql(1);",
+                  "    pm.expect(byEmail['bob+bounce@example.com'].last_error).to.include('550 5.1.1');",
+                  "});",
+                  "pm.test('reject: permanent 554, one attempt', () => {",
+                  "    pm.expect(byEmail['carol+reject@example.com'].attempts).to.eql(1);",
+                  "    pm.expect(byEmail['carol+reject@example.com'].last_error).to.include('554 5.7.1');",
+                  "});",
+                  "pm.test('down: retried with backoff until the attempt budget ran out', () => {",
+                  "    pm.expect(byEmail['erin+down@example.com'].attempts).to.eql(5);",
+                  "    pm.expect(byEmail['erin+down@example.com'].last_error).to.include('gave up after 5 attempts');",
+                  "});",
+                  "pm.test('crash: unexpected error retried like a transient one', () => {",
+                  "    pm.expect(byEmail['frank+crash@example.com'].attempts).to.eql(5);",
+                  "    pm.expect(byEmail['frank+crash@example.com'].last_error).to.include('SimulatedCrash');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Delivered deliveries include the recovered retry",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/v1/campaigns/{{campaignId}}/deliveries?status=DELIVERED"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const byEmail = Object.fromEntries(pm.response.json().items.map(d => [d.email, d]));",
+                  "pm.test('three delivered', () => pm.expect(Object.keys(byEmail)).to.have.members([",
+                  "    'alice@example.com', 'alice+slow@example.com', 'dave+flaky2@example.com']));",
+                  "pm.test('flaky2 needed three attempts', () => pm.expect(byEmail['dave+flaky2@example.com'].attempts).to.eql(3));",
+                  "pm.test('delivered rows carry no error', () => Object.values(byEmail).forEach(d => pm.expect(d.last_error).to.eql(null)));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "SSE stream of a finished campaign ends with completed",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/v1/campaigns/{{campaignId}}/events"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('text/event-stream', () => pm.expect(pm.response.headers.get('Content-Type')).to.include('text/event-stream'));",
+                  "const text = pm.response.text();",
+                  "pm.test('progress then completed', () => {",
+                  "    pm.expect(text).to.include('event: progress');",
+                  "    pm.expect(text.trim()).to.match(/event: completed\\nid: \\d+\\ndata: .*COMPLETED_WITH_FAILURES.*$/s);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Cancelling a finished campaign is a conflict",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/v1/campaigns/{{campaignId}}/cancel"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('409 Conflict', () => pm.response.to.have.status(409));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "2. Same list again: suppression",
+      "item": [
+        {
+          "name": "Create a second campaign for the same list",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/v1/campaigns",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"list_id\": \"{{listId}}\",\n  \"subject\": \"Failure flow, second send\",\n  \"body\": \"Second send to the same list.\"\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('202 Accepted', () => pm.response.to.have.status(202));",
+                  "pm.collectionVariables.set('campaign2Id', pm.response.json().id);",
+                  "pm.collectionVariables.set('polls', 0);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Poll the second campaign until it finishes",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/v1/campaigns/{{campaign2Id}}"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const c = pm.response.json();",
+                  "const terminal = ['COMPLETED', 'COMPLETED_WITH_FAILURES', 'CANCELLED'];",
+                  "const polls = Number(pm.collectionVariables.get('polls') || 0) + 1;",
+                  "pm.collectionVariables.set('polls', polls);",
+                  "if (!terminal.includes(c.status) && polls < Number(pm.collectionVariables.get('maxPolls'))) {",
+                  "    pm.execution.setNextRequest(pm.info.requestName);",
+                  "    setTimeout(() => {}, Number(pm.collectionVariables.get('pollIntervalMs')));",
+                  "    return;",
+                  "}",
+                  "pm.test('finished', () => pm.expect(c.status).to.eql('COMPLETED_WITH_FAILURES'));",
+                  "pm.test('4 suppressed (3 delivered within the window + the bounced address), 3 failed again', () => {",
+                  "    pm.expect(c.counts).to.include({ suppressed: 4, failed: 3, delivered: 0 });",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Suppressed deliveries say why",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/v1/campaigns/{{campaign2Id}}/deliveries?status=SUPPRESSED"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const byEmail = Object.fromEntries(pm.response.json().items.map(d => [d.email, d]));",
+                  "pm.test('bounced address is on the suppression list', () => {",
+                  "    pm.expect(byEmail['bob+bounce@example.com'].last_error).to.include('suppression list');",
+                  "    pm.expect(byEmail['bob+bounce@example.com'].attempts).to.eql(0);",
+                  "});",
+                  "pm.test('recently delivered addresses are inside the suppression window', () => {",
+                  "    ['alice@example.com', 'alice+slow@example.com', 'dave+flaky2@example.com'].forEach(e =>",
+                  "        pm.expect(byEmail[e].last_error).to.include('suppression window'));",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "3. Request edge cases for POST /api/v1/campaigns",
+      "item": [
+        {
+          "name": "Unknown list -> 404",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/v1/campaigns",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"list_id\": \"does-not-exist\", \"body\": \"x\"}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('404', () => pm.response.to.have.status(404));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Blank body -> 422",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/v1/campaigns",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"list_id\": \"{{listId}}\", \"body\": \"   \"}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('422', () => pm.response.to.have.status(422));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Missing list_id -> 422",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/v1/campaigns",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"body\": \"x\"}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('422', () => pm.response.to.have.status(422));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Header injection in subject -> 422",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/v1/campaigns",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"list_id\": \"{{listId}}\", \"body\": \"x\", \"subject\": \"Hi\\r\\nBcc: victim@example.com\"}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('422', () => pm.response.to.have.status(422));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Non-HTTP callback_url -> 422",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/v1/campaigns",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"list_id\": \"{{listId}}\", \"body\": \"x\", \"callback_url\": \"ftp://hooks.example.com/x\"}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('422', () => pm.response.to.have.status(422));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Malformed JSON -> 422",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/v1/campaigns",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"list_id\": "
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('422', () => pm.response.to.have.status(422));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Unknown campaign -> 404",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/v1/campaigns/does-not-exist"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('404', () => pm.response.to.have.status(404));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

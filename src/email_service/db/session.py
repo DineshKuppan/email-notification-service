@@ -12,8 +12,6 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
-from email_service.db.models import Base
-
 
 def _set_sqlite_pragmas(dbapi_conn: Any, _record: Any) -> None:
     cursor = dbapi_conn.cursor()
@@ -47,10 +45,6 @@ class Database:
 
     def session(self) -> AsyncSession:
         return self.sessionmaker()
-
-    async def create_all(self) -> None:
-        async with self.engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
 
     async def ping(self) -> None:
         async with self.engine.connect() as conn:

@@ -40,7 +40,7 @@ def build_container(
 ) -> Container:
     clock = clock or SystemClock()
     db = Database(settings.database_url)
-    sender = sender or build_sender(settings)
+    sender = sender or build_sender(settings, clock)
     notifier = CompletionNotifier(
         settings=settings,
         db=db,

@@ -80,7 +80,11 @@ class CompletionNotifier:
         try:
             await self._notify(campaign_id)
         except Exception:
-            logger.exception("completion webhook for campaign %s crashed", campaign_id)
+            logger.exception(
+                "completion webhook for campaign %s crashed",
+                campaign_id,
+                extra={"campaign_id": campaign_id},
+            )
 
     async def _notify(self, campaign_id: str) -> None:
         async with self.db.session() as session:
@@ -100,9 +104,18 @@ class CompletionNotifier:
             await repo.set_webhook_result(session, campaign_id, status=status, error=error)
             await session.commit()
         if error is None:
-            logger.info("completion webhook for campaign %s delivered", campaign_id)
+            logger.info(
+                "completion webhook for campaign %s delivered",
+                campaign_id,
+                extra={"campaign_id": campaign_id, "webhook_status": status},
+            )
         else:
-            logger.warning("completion webhook for campaign %s failed: %s", campaign_id, error)
+            logger.warning(
+                "completion webhook for campaign %s failed: %s",
+                campaign_id,
+                error,
+                extra={"campaign_id": campaign_id, "webhook_status": status},
+            )
 
     async def _post_with_retry(
         self, url: str, campaign_id: str, payload: dict[str, Any]

@@ -130,6 +130,10 @@ class Campaign(Base):
     status: Mapped[CampaignStatus] = mapped_column(_enum(CampaignStatus), index=True)
     callback_url: Mapped[str | None] = mapped_column(String(2048))
     idempotency_key: Mapped[str | None] = mapped_column(String(255), unique=True)
+    # SHA-256 of the validated request that created the campaign. A later request with the same
+    # idempotency_key must match it, otherwise it is rejected with 409. NULL for campaigns
+    # created before fingerprints existed: those keys replay without comparison.
+    request_fingerprint: Mapped[str | None] = mapped_column(String(64))
     total: Mapped[int]
     created_at: Mapped[datetime]
     started_at: Mapped[datetime | None]

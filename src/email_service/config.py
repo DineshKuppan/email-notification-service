@@ -25,14 +25,19 @@ class Settings(BaseSettings):
     # --- App -----------------------------------------------------------------
     app_env: Literal["dev", "test", "prod"] = "dev"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
+    # text: human-readable lines. json: one JSON object per line, for log shippers.
+    log_format: Literal["text", "json"] = "text"
     api_prefix: str = "/api/v1"
 
     # --- Database ------------------------------------------------------------
     # Swap to "postgresql+asyncpg://user:pass@host/db" once Postgres support lands (Phase 6).
     database_url: str = "sqlite+aiosqlite:///./data/email_service.db"
+    # Apply Alembic migrations on startup. Turn off when a separate step runs
+    # `python -m email_service.migrate` (e.g. several API/worker processes on one Postgres).
+    auto_migrate: bool = True
 
     # --- Email provider ------------------------------------------------------
-    email_provider: Literal["console", "smtp"] = "console"
+    email_provider: Literal["console", "smtp", "simulated"] = "console"
     email_from: EmailStr = "no-reply@example.com"
     default_subject: str = Field(default="Notification", min_length=1, max_length=255)
 
@@ -42,6 +47,8 @@ class Settings(BaseSettings):
     smtp_password: SecretStr | None = None
     smtp_use_tls: bool = False
     provider_timeout_seconds: float = Field(default=10.0, gt=0)
+    # Only for EMAIL_PROVIDER=simulated: how long a "+slow" address takes to deliver.
+    simulated_slow_seconds: float = Field(default=1.0, ge=0)
 
     # --- Input limits --------------------------------------------------------
     max_csv_bytes: int = Field(default=5 * 1024 * 1024, gt=0)
@@ -94,6 +101,8 @@ class Settings(BaseSettings):
     def _check_consistency(self) -> Settings:
         if self.retry_max_delay_seconds < self.retry_base_delay_seconds:
             raise ValueError("RETRY_MAX_DELAY_SECONDS must be >= RETRY_BASE_DELAY_SECONDS")
+        if self.email_provider == "simulated" and self.app_env == "prod":
+            raise ValueError("EMAIL_PROVIDER=simulated is not allowed when APP_ENV=prod")
         if self.sending_lease_seconds <= self.provider_timeout_seconds:
             # Otherwise a slow-but-successful send could be reclaimed and sent twice.
             raise ValueError("SENDING_LEASE_SECONDS must be > PROVIDER_TIMEOUT_SECONDS")

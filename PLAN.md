@@ -4,7 +4,7 @@ Source requirements: `DRAFT-PLAN-SPEC.md`. This is a small bulk-email product. A
 addresses and a plain-text message. The service sends the message to every address, reports progress, and tells
 the client when the job is done.
 
-Status: **Phases 0–3 done.** Next: Phase 4. Each phase ends with passing tests and is reviewed before the next one starts.
+Status: **Phases 0–4 done.** Next: Phase 5. Each phase ends with passing tests and is reviewed before the next one starts.
 
 ---
 
@@ -175,7 +175,7 @@ Each phase is one reviewable change. The suite (`uv run pytest`) and `uv run ruf
 - Add the suppression list and the time-window check (applied at claim time, so it also covers campaigns created earlier).
 - **Tests:** backoff values and cap (table-driven, with the clock injected); transient errors then success leave `DELIVERED` with `attempts = 3`; a permanent error gives `FAILED` and adds a suppression row; the window marks the second campaign's rows `SUPPRESSED`; window `0` disables it.
 
-### Phase 4: Progress tracking and completion notice
+### Phase 4: Progress tracking and completion notice ✅
 - Add the progress endpoint with counts and percent, `GET /campaigns/{id}/deliveries` with filters, and the SSE endpoint.
 - Add the completion webhook with retry and the sent-once guard, and the cancel endpoint.
 - **Tests:** counts are correct mid-run; the SSE stream sends `progress` events and then `completed`; the webhook is called once (mocked `httpx` transport); a webhook failure leaves the campaign `COMPLETED`.

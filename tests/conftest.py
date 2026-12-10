@@ -10,7 +10,7 @@ from fastapi import FastAPI
 from email_service.config import Settings, get_settings
 from email_service.container import Container
 from email_service.main import create_app
-from tests.fakes import FakeClock, MockSender
+from tests.fakes import FakeClock, FakeWebhook, MockSender
 
 
 @pytest.fixture(autouse=True)
@@ -42,8 +42,13 @@ def sender() -> MockSender:
 
 
 @pytest.fixture
-def app(settings: Settings, clock: FakeClock, sender: MockSender) -> FastAPI:
-    return create_app(settings, clock=clock, sender=sender)
+def webhook() -> FakeWebhook:
+    return FakeWebhook()
+
+
+@pytest.fixture
+def app(settings: Settings, clock: FakeClock, sender: MockSender, webhook: FakeWebhook) -> FastAPI:
+    return create_app(settings, clock=clock, sender=sender, webhook_transport=webhook.transport)
 
 
 @pytest.fixture

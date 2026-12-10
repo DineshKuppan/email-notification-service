@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from email_service.clock import Clock
 from email_service.config import Settings
 from email_service.container import Container
+from email_service.notifications.webhook import CompletionNotifier
 
 
 def get_container(request: Request) -> Container:
@@ -27,6 +28,10 @@ def get_clock(container: ContainerDep) -> Clock:
     return container.clock
 
 
+def get_notifier(container: ContainerDep) -> CompletionNotifier:
+    return container.notifier
+
+
 async def get_session(container: ContainerDep) -> AsyncIterator[AsyncSession]:
     async with container.db.session() as session:
         yield session
@@ -35,3 +40,4 @@ async def get_session(container: ContainerDep) -> AsyncIterator[AsyncSession]:
 SettingsDep = Annotated[Settings, Depends(get_app_settings)]
 ClockDep = Annotated[Clock, Depends(get_clock)]
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
+NotifierDep = Annotated[CompletionNotifier, Depends(get_notifier)]

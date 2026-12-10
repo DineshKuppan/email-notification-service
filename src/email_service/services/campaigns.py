@@ -105,3 +105,15 @@ async def get_progress(session: AsyncSession, campaign_id: str) -> CampaignProgr
     return CampaignProgress(
         campaign=campaign, counts=await repo.delivery_counts(session, campaign_id)
     )
+
+
+class CampaignAlreadyFinished(Exception):
+    pass
+
+
+async def cancel_campaign(session: AsyncSession, campaign_id: str, *, now: datetime) -> None:
+    if await repo.get_campaign(session, campaign_id) is None:
+        raise CampaignNotFound(campaign_id)
+    if not await repo.cancel_campaign(session, campaign_id, now=now):
+        raise CampaignAlreadyFinished(campaign_id)
+    await session.commit()

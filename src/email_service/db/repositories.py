@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from email_service.db.models import (
     ACTIVE_DELIVERY_STATUSES,
+    TERMINAL_CAMPAIGN_STATUSES,
     AttemptOutcome,
     Campaign,
     CampaignStatus,
@@ -172,6 +173,76 @@ async def finalize_campaign_if_done(
         .values(status=new_status, completed_at=now)
     )
     return new_status if result.rowcount == 1 else None  # type: ignore[attr-defined]
+
+
+async def claim_completion_notification(
+    session: AsyncSession, campaign_id: str, *, now: datetime
+) -> bool:
+    """Take the (single) right to send this campaign's completion webhook."""
+    result = await session.execute(
+        update(Campaign)
+        .where(
+            Campaign.id == campaign_id,
+            Campaign.callback_url.is_not(None),
+            Campaign.completion_notified_at.is_(None),
+            Campaign.status.in_(TERMINAL_CAMPAIGN_STATUSES),
+        )
+        .values(completion_notified_at=now, webhook_status="PENDING")
+    )
+    return bool(result.rowcount)  # type: ignore[attr-defined]
+
+
+async def set_webhook_result(
+    session: AsyncSession, campaign_id: str, *, status: str, error: str | None
+) -> None:
+    await session.execute(
+        update(Campaign)
+        .where(Campaign.id == campaign_id)
+        .values(webhook_status=status, webhook_last_error=error)
+    )
+
+
+async def cancel_campaign(session: AsyncSession, campaign_id: str, *, now: datetime) -> bool:
+    """Cancel a running campaign: queued/retrying deliveries become CANCELLED.
+
+    Deliveries already SENDING finish normally. Returns False if the campaign is already final.
+    """
+    result = await session.execute(
+        update(Campaign)
+        .where(
+            Campaign.id == campaign_id,
+            Campaign.status.in_([CampaignStatus.QUEUED, CampaignStatus.PROCESSING]),
+        )
+        .values(status=CampaignStatus.CANCELLED, completed_at=now)
+    )
+    if not result.rowcount:  # type: ignore[attr-defined]
+        return False
+    await session.execute(
+        update(Delivery)
+        .where(
+            Delivery.campaign_id == campaign_id,
+            Delivery.status.in_([DeliveryStatus.PENDING, DeliveryStatus.RETRYING]),
+        )
+        .values(status=DeliveryStatus.CANCELLED, updated_at=now)
+        .execution_options(synchronize_session=False)
+    )
+    return True
+
+
+async def list_deliveries(
+    session: AsyncSession,
+    campaign_id: str,
+    *,
+    status: DeliveryStatus | None,
+    limit: int,
+    after_id: int | None,
+) -> Sequence[Delivery]:
+    stmt = select(Delivery).where(Delivery.campaign_id == campaign_id)
+    if status is not None:
+        stmt = stmt.where(Delivery.status == status)
+    if after_id is not None:
+        stmt = stmt.where(Delivery.id > after_id)
+    return (await session.scalars(stmt.order_by(Delivery.id).limit(limit))).all()
 
 
 # --- Delivery queue -----------------------------------------------------------------------------

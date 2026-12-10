@@ -4,7 +4,7 @@ from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_validator
 
-from email_service.db.models import CampaignStatus
+from email_service.db.models import CampaignStatus, DeliveryStatus
 from email_service.services.campaigns import CampaignProgress
 
 
@@ -144,3 +144,21 @@ class CampaignOut(BaseModel):
                 "list": f"{api_prefix}/lists/{c.list_id}",
             },
         )
+
+
+class DeliveryOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    email: str
+    status: DeliveryStatus
+    attempts: int
+    last_error: str | None
+    next_attempt_at: datetime | None
+    sent_at: datetime | None
+    updated_at: datetime
+
+
+class DeliveryPage(BaseModel):
+    items: list[DeliveryOut]
+    next_cursor: int | None

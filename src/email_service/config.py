@@ -10,7 +10,7 @@ from __future__ import annotations
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import EmailStr, Field, SecretStr, model_validator
+from pydantic import EmailStr, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -76,7 +76,19 @@ class Settings(BaseSettings):
     # --- Notifications -------------------------------------------------------
     webhook_timeout_seconds: float = Field(default=5.0, gt=0)
     webhook_max_attempts: int = Field(default=5, ge=1)
+    webhook_retry_base_delay_seconds: float = Field(default=1.0, gt=0)
+    webhook_retry_max_delay_seconds: float = Field(default=30.0, gt=0)
+    # When set, webhook bodies are signed: X-Signature-SHA256 = hex(HMAC-SHA256(secret, body)).
+    webhook_secret: SecretStr | None = None
     sse_interval_seconds: float = Field(default=1.0, gt=0)
+
+    @field_validator("smtp_username", "smtp_password", "webhook_secret", mode="before")
+    @classmethod
+    def _blank_is_unset(cls, value: object) -> object:
+        # `SMTP_PASSWORD=` in a .env file means "not set", not "empty password".
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
     @model_validator(mode="after")
     def _check_consistency(self) -> Settings:

@@ -2,20 +2,34 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import APIRouter, File, Form, Header, HTTPException, Response, UploadFile, status
+from fastapi import (
+    APIRouter,
+    File,
+    Form,
+    Header,
+    HTTPException,
+    Query,
+    Response,
+    UploadFile,
+    status,
+)
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
-from email_service.api.deps import ClockDep, SessionDep, SettingsDep
+from email_service.api.deps import ClockDep, NotifierDep, SessionDep, SettingsDep
 from email_service.api.schemas import (
     CampaignContent,
     CampaignCreate,
     CampaignOut,
+    DeliveryOut,
+    DeliveryPage,
     ImportErrorOut,
 )
 from email_service.api.uploads import import_csv, import_error_response
 from email_service.config import Settings
+from email_service.db import repositories as repo
+from email_service.db.models import CampaignStatus, DeliveryStatus
 from email_service.services import campaigns as svc
 from email_service.services.csv_importer import CsvImportError
 
@@ -143,4 +157,49 @@ async def get_campaign(campaign_id: str, session: SessionDep, settings: Settings
         progress = await svc.get_progress(session, campaign_id)
     except svc.CampaignNotFound as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Campaign not found.") from exc
+    return CampaignOut.from_progress(progress, api_prefix=settings.api_prefix)
+
+
+@router.get("/{campaign_id}/deliveries", response_model=DeliveryPage)
+async def list_deliveries(
+    campaign_id: str,
+    session: SessionDep,
+    status_filter: Annotated[DeliveryStatus | None, Query(alias="status")] = None,
+    limit: Annotated[int, Query(ge=1, le=1000)] = 100,
+    cursor: Annotated[int | None, Query(description="next_cursor from the previous page")] = None,
+) -> DeliveryPage:
+    """Per-recipient detail: status, attempts and the last error. Filter with ``?status=FAILED``."""
+    if await repo.get_campaign(session, campaign_id) is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Campaign not found.")
+    rows = await repo.list_deliveries(
+        session, campaign_id, status=status_filter, limit=limit + 1, after_id=cursor
+    )
+    page = rows[:limit]
+    return DeliveryPage(
+        items=[DeliveryOut.model_validate(d) for d in page],
+        next_cursor=page[-1].id if len(rows) > limit else None,
+    )
+
+
+@router.post(
+    "/{campaign_id}/cancel",
+    response_model=CampaignOut,
+    responses={409: {"description": "The campaign has already finished"}},
+)
+async def cancel_campaign(
+    campaign_id: str,
+    session: SessionDep,
+    settings: SettingsDep,
+    clock: ClockDep,
+    notifier: NotifierDep,
+) -> CampaignOut:
+    """Stop a campaign. Messages already being sent finish; everything still queued is cancelled."""
+    try:
+        await svc.cancel_campaign(session, campaign_id, now=clock.now())
+    except svc.CampaignNotFound as exc:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Campaign not found.") from exc
+    except svc.CampaignAlreadyFinished as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, "Campaign has already finished.") from exc
+    await notifier.schedule(campaign_id, CampaignStatus.CANCELLED)
+    progress = await svc.get_progress(session, campaign_id)
     return CampaignOut.from_progress(progress, api_prefix=settings.api_prefix)

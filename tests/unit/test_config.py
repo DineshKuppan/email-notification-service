@@ -69,3 +69,20 @@ def test_max_delay_must_not_be_below_base(monkeypatch: pytest.MonkeyPatch) -> No
 
 def test_get_settings_is_cached() -> None:
     assert get_settings() is get_settings()
+
+
+def test_blank_optional_secrets_are_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SMTP_USERNAME", "")
+    monkeypatch.setenv("SMTP_PASSWORD", " ")
+    monkeypatch.setenv("WEBHOOK_SECRET", "")
+    s = Settings(_env_file=None)
+    assert (s.smtp_username, s.smtp_password, s.webhook_secret) == (None, None, None)
+
+
+def test_env_example_loads() -> None:
+    from pathlib import Path
+
+    example = Path(__file__).resolve().parents[2] / ".env.example"
+    s = Settings(_env_file=example)
+    assert s.smtp_password is None
+    assert s.webhook_secret is None

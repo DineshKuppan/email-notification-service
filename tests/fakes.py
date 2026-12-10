@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import json
 from collections import Counter
 from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import httpx
 
 from email_service.providers.base import OutgoingEmail, SendResult
 
@@ -72,3 +76,26 @@ class MockSender:
 
     async def close(self) -> None:
         self.closed = True
+
+
+class FakeWebhook:
+    """httpx transport standing in for the client's webhook endpoint.
+
+    ``responses`` is consumed in order: an int is an HTTP status, an exception is raised as a
+    network error. When exhausted, every call returns 200.
+    """
+
+    def __init__(self, *responses: int | Exception) -> None:
+        self.requests: list[httpx.Request] = []
+        self._responses = list(responses)
+        self.transport = httpx.MockTransport(self._handle)
+
+    def _handle(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        outcome = self._responses.pop(0) if self._responses else 200
+        if isinstance(outcome, Exception):
+            raise outcome
+        return httpx.Response(outcome)
+
+    def json(self, index: int = -1) -> Any:
+        return json.loads(self.requests[index].content)

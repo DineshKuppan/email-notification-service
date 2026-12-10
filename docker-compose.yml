@@ -1,0 +1,78 @@
+# Full stack: Postgres, a one-off migration step, the API, two delivery workers and Mailpit
+# (an SMTP catcher with a web UI, so no real email is sent).
+#
+#   docker compose up --build -d
+#   open http://localhost:8000/docs   (API)   and   http://localhost:8025   (caught email)
+#   docker compose down -v            (stop and delete the database volume)
+
+x-app: &app
+  build: .
+  image: email-notification-service:local
+  restart: unless-stopped
+  environment: &app-env
+    APP_ENV: dev
+    LOG_FORMAT: json
+    DATABASE_URL: postgresql+asyncpg://ens:ens@postgres:5432/email_service
+    AUTO_MIGRATE: "false"          # the migrate service does it once, before anything starts
+    EMAIL_PROVIDER: smtp
+    SMTP_HOST: mailpit
+    SMTP_PORT: "1025"
+    EMAIL_FROM: no-reply@example.com
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: ens
+      POSTGRES_PASSWORD: ens
+      POSTGRES_DB: email_service
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ens -d email_service"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  mailpit:
+    image: axllent/mailpit:v1.27
+    ports:
+      - "${MAILPIT_UI_PORT:-8025}:8025"
+
+  migrate:
+    <<: *app
+    restart: "no"
+    command: ["python", "-m", "email_service.migrate"]
+    healthcheck:
+      disable: true
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    <<: *app
+    environment:
+      <<: *app-env
+      WORKER_ENABLED: "false"      # sending is done by the worker service
+    ports:
+      - "${API_PORT:-8000}:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  worker:
+    <<: *app
+    command: ["python", "-m", "email_service.worker"]
+    deploy:
+      replicas: 2                  # claims are atomic (SKIP LOCKED): scale freely
+    stop_grace_period: 30s         # > SHUTDOWN_GRACE_SECONDS, so in-flight sends can finish
+    healthcheck:
+      disable: true
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      mailpit:
+        condition: service_started
+
+volumes:
+  pgdata:
